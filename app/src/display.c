@@ -64,8 +64,9 @@ static int wait_refresh_done(int timeout_high_ms, int timeout_low_ms)
 	return 0;
 }
 
-#define EPD_WIDTH  DT_PROP(DT_NODELABEL(epd), width)
-#define EPD_HEIGHT DT_PROP(DT_NODELABEL(epd), height)
+#define EPD_WIDTH DT_PROP(DT_NODELABEL(epd), width)
+/* SSD16xx only accepts whole 8-row pages (driver panel_h = height - height%8) */
+#define EPD_HEIGHT (DT_PROP(DT_NODELABEL(epd), height) & ~7)
 
 static uint8_t fb[EPD_WIDTH * EPD_HEIGHT / 8];
 

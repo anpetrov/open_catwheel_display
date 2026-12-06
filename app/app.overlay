@@ -1,0 +1,60 @@
+/ {
+    chosen {
+        zephyr,display = &epd;
+    };
+
+    dbi: mipi_dbi_epd {
+        compatible = "zephyr,mipi-dbi-spi";
+        spi-dev = <&spi22>; /* your SPIM instance */
+        dc-gpios = <&gpio1 9 GPIO_ACTIVE_HIGH>;    /* your DC pin */
+        reset-gpios = <&gpio1 12 GPIO_ACTIVE_LOW>;  /* your RST pin */
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        epd: ssd16xxfb@0 {
+            compatible = "gooddisplay,gdey0213b74", "solomon,ssd1680";
+            reg = <0>;
+            mipi-max-frequency = <1000000>;
+            /* width must be a multiple of 8, real panel is 250x122 */
+            width = <256>;
+            height = <122>;
+            busy-gpios = <&gpio2 6 GPIO_ACTIVE_HIGH>; /* your BUSY pin */
+            tssv = <0x80>;
+            full {
+                border-waveform = <0x05>;
+            };
+            partial {
+                border-waveform = <0x3c>;
+            };
+        };
+    };
+};
+
+&pinctrl {
+    spi22_epd_default: spi22-epd-default {
+	group1 {
+	    psels = <NRF_PSEL(SPIM_SCK, 1, 11)>,
+		<NRF_PSEL(SPIM_MOSI, 1, 6)>,
+		<NRF_PSEL(SPIM_MISO, 1, 7)>;
+	};
+    };
+    spi22_epd_sleep: spi22-epd-sleep {
+	group1 {
+	    psels = <NRF_PSEL(SPIM_SCK, 1, 11)>,
+		<NRF_PSEL(SPIM_MOSI, 1, 6)>,
+		<NRF_PSEL(SPIM_MISO, 1, 7)>;
+	    low-power-enable;
+	};
+    };
+};
+
+&spi22 {
+    cs-gpios = <&gpio2 10 GPIO_ACTIVE_LOW>; /* your CS pin */
+    compatible = "nordic,nrf-spim";
+    status = "okay";
+    pinctrl-0 = <&spi22_epd_default>;
+    pinctrl-1 = <&spi22_epd_sleep>;
+    pinctrl-names = "default", "sleep";
+    easydma-maxcnt-bits = <16>;
+};
+

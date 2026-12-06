@@ -11,3 +11,5 @@ project(app LANGUAGES C)
 
 target_sources(app PRIVATE src/main.c)
 target_sources(app PRIVATE src/low_power.c)
+target_sources(app PRIVATE src/display.c)
+target_sources(app PRIVATE src/mqtt_client.c)

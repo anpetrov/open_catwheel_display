@@ -12,7 +12,7 @@
 
 #define APP_MQTT_BUFFER_SIZE	128
 
-#define MQTT_CLIENTID		"zephyr_publisher"
+#define MQTT_CLIENTID		"catwheel_display"
 
 
 #endif

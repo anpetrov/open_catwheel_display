@@ -1,57 +1,10 @@
-# Open Catwheel run detector
+# Open Catwheel display
 
-Detect 'onefastcat' wheel turning, and publish MQTT message with number of rotations.
-Uses Thread for communication, operates as Sleepy End Device. Consumes 30uA in sleep mode,
-with 1 sec poll interval.
+The purpose of this device is to subscribe to MQTT messages and publish them on attached display, which is currently an e-paper screen.
+The primary design goal is to achieve minimum power usage and keep project last for several years on 3xAAA batteries.
 
-## building
-```
-west build -b ebyte_e73_custom/nrf52840 open_catwheel/app
-```
-## flashing
-```
-flash -d zephyr/build/ -r pyocd
-```
+nRF54L15 chip is used on with Minew ME54BS01-nRF54L15 module.
 
-## Setting with Home Assistant
-
-The sensor publishes number of detections on `homeassistant/sensor/catwheel/state` topic.
-HA can auto-create mqtt sensors, so the following example configuration can be used:
-
-```
-  mosquitto_pub -r -h MQTT_SERVER_IP -p 1883 -t "homeassistant/sensor/catwheelD/config" -f
-  {
-    "device_class":"distance",
-    "state_topic":"homeassistant/sensor/catwheel/state",
-    "unit_of_measurement":"m",
-    "value_template":"{{ value_json.distance}}",
-    "unique_id":"cat_wheel_01",
-    "device":{
-       "identifiers":[
-           "cat_wheel_01"
-       ],
-       "name":"cat wheel"
-    }
- }
-
-```
-Also, separate sensor for weight:
-```
-  mosquitto_pub -r -h MQTT_SERVER_IP -p 1883 -t "homeassistant/sensor/catwheelW/config" -f f1
-  {
-    "device_class":"weight",
-    "state_topic":"homeassistant/sensor/catwheel/state",
-    "unit_of_measurement":"g",
-    "value_template":"{{ value_json.weight}}",
-    "unique_id":"cat_wheel_02",
-    "device":{
-       "identifiers":[
-           "cat_wheel_01"
-       ],
-       "name":"cat wheel"
-    }
-}
-```
 
 ## OTA
 

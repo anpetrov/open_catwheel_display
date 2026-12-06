@@ -5,7 +5,6 @@ LOG_MODULE_REGISTER(app_mqtt, LOG_LEVEL_DBG);
 #include <zephyr/net/socket.h>
 #include <zephyr/net/mqtt.h>
 #include <zephyr/data/json.h>
-#include <zephyr/random/random.h>
 #include <zephyr/posix/arpa/inet.h>
 #include "mqtt_client.h"
 #include "config.h"
@@ -16,9 +15,6 @@ void app_handle_command(char *topic, char *payload);
 static uint8_t rx_buffer[CONFIG_APP_MQTT_PAYLOAD_SIZE];
 static uint8_t tx_buffer[CONFIG_APP_MQTT_PAYLOAD_SIZE];
 
-/* MQTT payload buffer */
-static uint8_t payload_buf[CONFIG_APP_MQTT_PAYLOAD_SIZE];
-
 /* MQTT broker details */
 static struct sockaddr_storage broker;
 
@@ -28,9 +24,6 @@ static int nfds;
 
 /* MQTT connectivity status flag */
 bool mqtt_connected;
-
-/* MQTT client ID buffer */
-static uint8_t client_id[50];
 
 static void prepare_fds(struct mqtt_client *client)
 {
@@ -47,19 +40,11 @@ static void clear_fds(void)
 	nfds = 0;
 }
 
-/** Initialise the MQTT client ID as the board name with random hex postfix */
-static void init_mqtt_client_id(void)
-{
-	snprintk(client_id, sizeof(client_id), CONFIG_BOARD"_%x", (uint8_t)sys_rand32_get());
-}
-
 static inline void on_mqtt_connect(void)
 {
 	mqtt_connected = true;
 	LOG_INF("Connected to MQTT broker!");
-	LOG_INF("Hostname: %s", CONFIG_APP_MQTT_BROKER_HOSTNAME);
-	LOG_INF("Client ID: %s", client_id);
-	LOG_INF("Port: %s", CONFIG_APP_MQTT_BROKER_PORT);
+	LOG_INF("Client ID: %s", MQTT_CLIENTID);
 	LOG_INF("TLS: %s",
 		IS_ENABLED(CONFIG_MQTT_LIB_TLS) ? "Enabled" : "Disabled");
 }
@@ -216,50 +201,6 @@ static int poll_mqtt_socket(struct mqtt_client *client, int timeout)
 	if (rc < 0) {
 		LOG_ERR("Socket poll error [%d]", rc);
 	}
-
-	return rc;
-}
-
-/** Retrieves a sensor sample and encodes it in JSON format */
-static int get_mqtt_payload(struct mqtt_binstr *payload)
-{
-	return -1;
-}
-
-int app_mqtt_publish(struct mqtt_client *client)
-{
-	int rc;
-	struct mqtt_publish_param param;
-	struct mqtt_binstr payload;
-	static uint16_t msg_id = 1;
-	struct mqtt_topic topic = {
-		.topic = {
-			.utf8 = CONFIG_APP_MQTT_PUB_TOPIC,
-			.size = strlen(topic.topic.utf8)
-		},
-		.qos = IS_ENABLED(CONFIG_APP_MQTT_QOS_0_AT_MOST_ONCE) ? 0 :
-			(IS_ENABLED(CONFIG_APP_MQTT_QOS_1_AT_LEAST_ONCE) ? 1 : 2)
-	};
-
-	rc = get_mqtt_payload(&payload);
-	if (rc != 0) {
-		LOG_ERR("Failed to get MQTT payload [%d]", rc);
-	}
-
-	param.message.topic = topic;
-	param.message.payload = payload;
-	param.message_id = msg_id++;
-	param.dup_flag = 0;
-	param.retain_flag = 0;
-
-	rc = mqtt_publish(client, &param);
-	if (rc != 0) {
-		LOG_ERR("MQTT Publish failed [%d]", rc);
-	}
-
-	LOG_INF("Published to topic '%s', QoS %d",
-			param.message.topic.topic.utf8,
-			param.message.topic.qos);
 
 	return rc;
 }

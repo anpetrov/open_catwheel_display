@@ -7,6 +7,8 @@
 #ifndef __MQTT_CLIENT_H__
 #define __MQTT_CLIENT_H__
 
+#include <zephyr/net/mqtt.h>
+
 /** MQTT connection timeouts */
 #define MSECS_NET_POLL_TIMEOUT	5000
 #define MSECS_WAIT_RECONNECT	1000
@@ -34,10 +36,5 @@ void app_mqtt_run(struct mqtt_client *client);
  *  @brief   Subscribe to user-defined MQTT topics
  */
 int app_mqtt_subscribe(struct mqtt_client *client);
-
-/**
- *  @brief  Publish MQTT payload
- */
-int app_mqtt_publish(struct mqtt_client *client);
 
 #endif /* __MQTT_CLIENT_H__ */

@@ -11,118 +11,8 @@ LOG_MODULE_REGISTER(display, LOG_LEVEL_INF);
 
 static const struct gpio_dt_spec busy_gpio =
 	GPIO_DT_SPEC_GET(DT_NODELABEL(epd), busy_gpios);
-static volatile int busy_high_samples;
-static volatile int busy_max_consec;
-
-static void busy_watch_thread(void *a, void *b, void *c)
-{
-	int consec = 0;
-
-	/* 12 s at 10 ms: covers both refreshes in test_display(). */
-	for (int i = 0; i < 1200; i++) {
-		if (gpio_pin_get_dt(&busy_gpio) > 0) {
-			busy_high_samples++;
-			if (++consec > busy_max_consec) {
-				busy_max_consec = consec;
-			}
-		} else {
-			consec = 0;
-		}
-		k_msleep(10);
-	}
-}
-
-K_THREAD_STACK_DEFINE(busy_stack, 1024);
-static struct k_thread busy_thread;
-
-/*
- * RST probe -- runs AFTER the pattern writes, so it cannot disturb
- * the driver test. Pulses RST (P2.00) and watches BUSY (P2.06) for
- * 2 s. This isolates power + RST + BUSY from SPI entirely: a
- * powered panel must drive BUSY high while it boots after reset,
- * even if SCK/MOSI/CS/DC are all wrong. If this also shows 0,
- * the fault is power, RST, or the BUSY wire -- not SPI.
- * If this pulses but the refresh watcher above did not, the
- * fault is SPI (CS/SCK/MOSI/DC) or the driver activation.
- */
-/*
- * DC toggle test -- runs FIRST in test_display(), before any display
- * write. Configures DC as an output (same lesson as RST:
- * a set without a configure does nothing) and toggles it
- * 0/1 every 500 ms, 5 times, logging each level. Watch it
- * on the logic analyzer: a square wave here proves the
- * overlay pin, the wire, and the HAT's DC input all work.
- * No square wave here means the fault is the pin/wire,
- * not the driver -- the driver toggles DC the same way,
- * via gpio_pin_set_dt, in every command/data transfer.
- * Leaves DC low (command state) when done.
- */
-static const struct gpio_dt_spec dc_gpio =
-	GPIO_DT_SPEC_GET(DT_NODELABEL(dbi), dc_gpios);
-
-static void dc_toggle_test(void)
-{
-	if (!gpio_is_ready_dt(&dc_gpio)) {
-		LOG_ERR("DC toggle test: gpio not ready");
-		return;
-	}
-	int ret = gpio_pin_configure_dt(&dc_gpio, GPIO_OUTPUT);
-	LOG_INF("DC toggle test: configure %d, starting", ret);
-	for (int i = 0; i < 5; i++) {
-		gpio_pin_set_dt(&dc_gpio, 1);
-		LOG_INF("DC toggle test: DC=1");
-		k_msleep(500);
-		gpio_pin_set_dt(&dc_gpio, 0);
-		LOG_INF("DC toggle test: DC=0");
-		k_msleep(500);
-	}
-	LOG_INF("DC toggle test: done, DC left low");
-}
-
 static const struct gpio_dt_spec rst_gpio =
 	GPIO_DT_SPEC_GET(DT_NODELABEL(dbi), reset_gpios);
-
-static void rst_probe(void)
-{
-	if (!gpio_is_ready_dt(&rst_gpio) ||
-	    !gpio_is_ready_dt(&busy_gpio)) {
-		LOG_ERR("RST probe: gpio not ready");
-		return;
-	}
-	LOG_INF("RST probe: RST=%d BUSY=%d before pulse",
-		gpio_pin_get_dt(&rst_gpio), gpio_pin_get_dt(&busy_gpio));
-	/* gpio_pin_set_dt uses LOGICAL values: RST is active-low,
-	 * so 1 = assert reset (physical low), 0 = release it. */
-	gpio_pin_set_dt(&rst_gpio, 1);
-	k_msleep(20);
-	gpio_pin_set_dt(&rst_gpio, 0);
-	LOG_INF("RST probe: RST released, watching BUSY for 2 s");
-	int high = 0, consec = 0, max_consec = 0;
-
-	for (int i = 0; i < 200; i++) {
-		if (gpio_pin_get_dt(&busy_gpio) > 0) {
-			high++;
-			if (++consec > max_consec) {
-				max_consec = consec;
-			}
-		} else {
-			consec = 0;
-		}
-		k_msleep(10);
-	}
-	LOG_INF("RST probe: BUSY %d high samples, longest %d x 10ms",
-		high, max_consec);
-	if (max_consec >= 5) {
-		LOG_INF("RST probe: BUSY pulsed after reset -- panel "
-			"is powered and RST/BUSY wiring is good; "
-			"fault is on the SPI side");
-	} else {
-		LOG_ERR("RST probe: BUSY never pulsed after reset -- "
-			"check HAT VCC (expect 3.3 V), RST wire (P2.00), "
-			"and BUSY wire (P2.06)");
-	}
-}
-
 /*
  * BUSY is the only signal that comes back from the panel, and
  * until 2026-11-27 nothing in the app ever checked it after
@@ -174,8 +64,8 @@ static int wait_refresh_done(int timeout_high_ms, int timeout_low_ms)
 	return 0;
 }
 
-#define EPD_WIDTH  256
-#define EPD_HEIGHT 120
+#define EPD_WIDTH  DT_PROP(DT_NODELABEL(epd), width)
+#define EPD_HEIGHT DT_PROP(DT_NODELABEL(epd), height)
 
 static uint8_t fb[EPD_WIDTH * EPD_HEIGHT / 8];
 
@@ -212,37 +102,6 @@ static void fill_rect(int x0, int y0, int x1, int y1, bool black)
 	for (int y = y0; y <= y1; y++) {
 		for (int x = x0; x <= x1; x++) {
 			set_px(x, y, black);
-		}
-	}
-}
-
-static void draw_test_pattern(void)
-{
-	memset(fb, 0xff, sizeof(fb)); /* all white */
-
-	/* Border, 2 px. */
-	fill_rect(0, 0, EPD_WIDTH - 1, 1, true);
-	fill_rect(0, EPD_HEIGHT - 2, EPD_WIDTH - 1, EPD_HEIGHT - 1, true);
-	fill_rect(0, 0, 1, EPD_HEIGHT - 1, true);
-	fill_rect(EPD_WIDTH - 2, 0, EPD_WIDTH - 1, EPD_HEIGHT - 1, true);
-
-	/* Diagonal. */
-	for (int i = 0; i < EPD_HEIGHT; i++) {
-		set_px(4 + i * 2, 4 + i, true);
-		set_px(5 + i * 2, 4 + i, true);
-	}
-
-	/* Three solid blocks, left to right. */
-	fill_rect(12, 20, 52, 60, true);
-	fill_rect(62, 20, 102, 60, true);
-	fill_rect(112, 20, 152, 60, true);
-
-	/* Checkerboard, bottom half. */
-	for (int y = 70; y < 112; y += 8) {
-		for (int x = 12; x < 240; x += 8) {
-			if (((x / 8) + (y / 8)) % 2 == 0) {
-				fill_rect(x, y, x + 7, y + 7, true);
-			}
 		}
 	}
 }
@@ -622,145 +481,6 @@ static int draw_with_retry(const struct device *disp)
 	}
 	LOG_ERR("draw failed after 3 attempts");
 	return -EIO;
-}
-
-int test_display(void)
-{
-	const struct device *disp = DEVICE_DT_GET(DT_CHOSEN(zephyr_display));
-
-	if (!device_is_ready(disp)) {
-		LOG_ERR("display device not ready");
-		return 0;
-	}
-
-	struct display_capabilities caps;
-	display_get_capabilities(disp, &caps);
-	LOG_INF("display: %ux%u, pixel format %d",
-		caps.x_resolution, caps.y_resolution, (int)caps.current_pixel_format);
-	/* Note: caps report 256x120; the panel shows the left 250 columns. */
-
-	/*
-	 * RST must be configured as an output HERE, in the app,
-	 * before anything else touches it. gpio_pin_set_dt() on
-	 * an unconfigured pin does nothing -- the pin stays an
-	 * input, floating, which is exactly the 2.12 V measured
-	 * on RST (2026-11-26): neither high nor low, so the panel
-	 * never cleanly leaves reset. The mipi_dbi driver is
-	 * supposed to configure it at init, but in this build
-	 * that evidently did not take effect before main() --
-	 * so do it explicitly. GPIO_OUTPUT_INACTIVE is logical
-	 * inactive: for an active-low RST that is physical high,
-	 * i.e. reset released.
-	 */
-	if (gpio_is_ready_dt(&rst_gpio)) {
-		int ret = gpio_pin_configure_dt(&rst_gpio,
-						GPIO_OUTPUT_INACTIVE);
-		LOG_INF("RST configure: %d, level now %d",
-			ret, gpio_pin_get_dt(&rst_gpio));
-	} else {
-		LOG_ERR("RST gpio not ready");
-	}
-	if (gpio_is_ready_dt(&busy_gpio)) {
-		gpio_pin_configure_dt(&busy_gpio, GPIO_INPUT);
-	}
-
-	/* DC square-wave test first, so the analyzer can see
-	 * whether the DC pin/wire works at all, before the
-	 * driver starts using it. */
-	dc_toggle_test();
-
-	struct display_buffer_descriptor desc = {
-		.buf_size = sizeof(fb),
-		.width = EPD_WIDTH,
-		.height = EPD_HEIGHT,
-		/* pitch is in PIXELS between consecutive rows, not bytes.
-		 * ssd16xx rejects pitch < width with -EINVAL ("Pitch is
-		 * smaller than width"), and pitch > width with -ENOTSUP,
-		 * so for a full-frame write pitch must equal the width. */
-		.pitch = EPD_WIDTH,
-	};
-
-	display_blanking_off(disp);
-
-	if (!gpio_is_ready_dt(&busy_gpio)) {
-		LOG_ERR("BUSY gpio not ready");
-	} else {
-		LOG_INF("BUSY at start: %d", gpio_pin_get_dt(&busy_gpio));
-		k_thread_create(&busy_thread, busy_stack,
-				K_THREAD_STACK_SIZEOF(busy_stack),
-				busy_watch_thread, NULL, NULL, NULL,
-				5, 0, K_NO_WAIT);
-	}
-
-	/*
-	 * Full-refresh clear first. The first display_write
-	 * below would otherwise be a PARTIAL refresh (the
-	 * overlay has a partial profile and blanking is off),
-	 * and a partial update with no prior full refresh --
-	 * comparing against whatever junk was in RAM at
-	 * power-on -- ghosts and speckles. So: blanking on
-	 * (selects the full profile), write all-white, blanking
-	 * off (triggers the full update), wait for it to
-	 * finish. Only then draw the pattern.
-	 * The wait is now a BUSY verification, not a blind 3 s
-	 * sleep: a clear that never started is reported, not
-	 * silently papered over.
-	 */
-	memset(fb, 0xff, sizeof(fb)); /* all white */
-	display_blanking_on(disp);
-	int ret = display_write(disp, 0, 0, &desc, fb);
-	LOG_INF("full clear write: %d (expect 0)", ret);
-	display_blanking_off(disp);
-	LOG_INF("full clear triggered, waiting for BUSY");
-	if (wait_refresh_done(500, 10000) < 0) {
-		LOG_ERR("full clear did not run");
-	}
-
-	draw_test_pattern();
-	ret = display_write(disp, 0, 0, &desc, fb);
-	LOG_INF("first display_write: %d (expect 0)", ret);
-	if (wait_refresh_done(500, 10000) < 0) {
-		LOG_ERR("pattern refresh did not run");
-	}
-
-	/* Second frame, inverted -- proves a second refresh works too. */
-	k_sleep(K_SECONDS(5));
-	for (size_t i = 0; i < sizeof(fb); i++) {
-		fb[i] = (uint8_t)~fb[i];
-	}
-	ret = display_write(disp, 0, 0, &desc, fb);
-	LOG_INF("second display_write (inverted): %d (expect 0)", ret);
-	if (wait_refresh_done(500, 10000) < 0) {
-		LOG_ERR("inverted refresh did not run");
-	}
-
-	k_thread_join(&busy_thread, K_FOREVER);
-	LOG_INF("BUSY: %d high samples, longest sustained high %d x 10ms",
-		busy_high_samples, busy_max_consec);
-	if (busy_max_consec >= 20) {
-		LOG_INF("BUSY pulsed: panel is connected and refreshing");
-	} else {
-		LOG_ERR("BUSY never pulsed: panel not driving BUSY -- "
-			"check power, RST, and the BUSY wire (P2.06)");
-	}
-
-	rst_probe();
-
-	return 0;
-}
-
-int draw_hello_world(void)
-{
-	const struct device *display = DEVICE_DT_GET(DT_CHOSEN(zephyr_display));
-	const char *s = "Hello World";
-	int scale = 3;
-	/* Text width: 11 chars * 6 cols * 3 px, minus the last gap. */
-	int w = (int)strlen(s) * 6 * scale - scale;
-	int h = 7 * scale;
-
-	memset(fb, 0xff, sizeof(fb)); /* all white */
-	draw_text((EPD_WIDTH - w) / 2, (EPD_HEIGHT - h) / 2, s, scale);
-	return draw_with_retry(display);
 }
 
 /*

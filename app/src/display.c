@@ -5,7 +5,10 @@
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/logging/log.h>
 #include <errno.h>
+#include <stdio.h>
 #include <string.h>
+
+#include "display.h"
 
 LOG_MODULE_REGISTER(display, LOG_LEVEL_INF);
 
@@ -247,14 +250,49 @@ static void draw_char(int x, int y, char c, int scale)
 	}
 }
 
-static void draw_text(int x, int y, const char *s, int scale)
+/*
+ * Text drawing. The dashboard builds its strings by concatenation,
+ * so a long value can overflow its cell; because the framebuffer is
+ * VTILED, an unclipped draw_char does not just fall off the panel, it
+ * smears onto the row below (byte (y/8)*EPD_WIDTH + x walks into the
+ * next page). Everything here therefore clips.
+ */
+static void text_clip(int x, int y, const char *s, int scale)
 {
-	/* 5 px glyph + 1 px gap, both scaled. */
 	while (*s) {
-		draw_char(x, y, *s, scale);
+		if (x >= 0 && x + 5 * scale < EPD_WIDTH &&
+		    y >= 0 && y + 7 * scale < EPD_HEIGHT) {
+			draw_char(x, y, *s, scale);
+		}
 		x += 6 * scale;
 		s++;
 	}
+}
+
+/* Centred on cx horizontally, top edge at y. */
+static void text_centered(int cx, int y, const char *s, int scale)
+{
+	text_clip(cx - (int)strlen(s) * 6 * scale / 2, y, s, scale);
+}
+
+/* Right-aligned so its last pixel column lands on rx. */
+static void text_right(int rx, int y, const char *s, int scale)
+{
+	text_clip(rx - ((int)strlen(s) * 6 * scale - scale), y, s, scale);
+}
+
+/* Largest scale in [min_scale, max_scale] that keeps s inside the
+ * panel with a 2 px margin. */
+static int fit_scale(const char *s, int max_scale, int min_scale)
+{
+	int n = strlen(s);
+
+	while (max_scale > min_scale &&
+	       n * 6 * max_scale - max_scale > EPD_WIDTH - 4) {
+		max_scale--;
+	}
+
+	return max_scale;
 }
 
 /*
@@ -485,7 +523,8 @@ static int draw_with_retry(const struct device *disp)
 }
 
 /*
- * Draw an arbitrary string from an MQTT payload, centered, scale 3.
+ * Draw an arbitrary string from an MQTT payload, centered and as
+ * big as the panel will take.
  *
  * This is the one the MQTT app calls. It used to be a single
  * unverified attempt: power on, full-refresh clear, then the
@@ -506,16 +545,126 @@ static int draw_with_retry(const struct device *disp)
  * brownout mid-refresh). The HAT is powered off on return
  * either way.
  */
-int draw_text_basic(char *s)
+int draw_text_basic(const char *s)
 {
 	const struct device *display = DEVICE_DT_GET(DT_CHOSEN(zephyr_display));
-	int scale = 6;
-	/* Text width: N chars * 6 cols * 3 px, minus the last gap. */
-	int w = (int)strlen(s) * 6 * scale - scale;
-	int h = 7 * scale;
+	/*
+	 * Scale 6: the glyph cell is 6*scale = 36 px wide, so
+	 * a 7-char string fills 252 of the 256 px panel.  That
+	 * is what "big centered string" looks like on this
+	 * panel.  The old code used scale 3 -- unreadable from
+	 * across the room and far smaller than intended.
+	 *
+	 * Anything longer than 7 characters shrinks instead of
+	 * overflowing: a fixed scale 6 put the left edge at a
+	 * negative x for a long payload, and draw_char does not
+	 * clip, so with a VTILED buffer that corrupted the row
+	 * below instead of just falling off the panel.
+	 */
+	int scale = fit_scale(s, 6, 1);
 
 	memset(fb, 0xff, sizeof(fb)); /* all white */
-	draw_text((EPD_WIDTH - w) / 2, (EPD_HEIGHT - h) / 2, s, scale);
+	text_centered(EPD_WIDTH / 2, (EPD_HEIGHT - 7 * scale) / 2, s, scale);
 	return draw_with_retry(display);
 }
 
+/*
+ * Dashboard, stacked and centred. With both cats present:
+ *
+ *   y  0.. 48   48            steps,  scale 7  (the headline)
+ *   y 51.. 78   72.5 kg       weight, scale 4
+ *   y 84        ---------     divider
+ *   y 88..101   Rosy   4.2 kg     3200   \ scale 2, weight and
+ *   y 104..117  Chucky 5.1 kg     4100   / steps in columns
+ *
+ * Steps is the largest because it is what the wheel measures and it
+ * changes constantly; the weight sits directly under it as the second
+ * half of the human reading, and the cats share the bottom band in the
+ * small font, right-aligned in two columns so the numbers line up.
+ * "kg" labels the weights, so no captions are needed and every pixel
+ * of height can go to the digits.
+ *
+ * Without the cats the two human numbers take the whole panel, and the
+ * scales are picked to fill it; the steps scale also shrinks if the
+ * number is too wide for the panel.
+ */
+int draw_dashboard(const struct dashboard_data *d)
+{
+	const struct device *display = DEVICE_DT_GET(DT_CHOSEN(zephyr_display));
+	char steps_s[16], weight_s[24];
+	const char *steps_txt, *weight_txt;
+	int steps_scale, weight_scale;
+	int y_steps, y_weight;
+	int cx = EPD_WIDTH / 2;
+
+	snprintf(steps_s, sizeof(steps_s), "%ld", (long)d->steps);
+	dashboard_fmt_weight(weight_s, sizeof(weight_s), d->weight_deci);
+
+	/* A field no payload has ever carried shows as a placeholder,
+	 * and the scale is picked for the string actually drawn. */
+	steps_txt = d->has_steps ? steps_s : "--";
+	weight_txt = d->has_weight ? weight_s : "-- kg";
+
+	if (d->show_cats) {
+		steps_scale = fit_scale(steps_txt, 7, 3);
+		weight_scale = fit_scale(weight_txt, 4, 2);
+
+		y_steps = 0;
+		y_weight = 7 * steps_scale + 2;
+	} else {
+		/* No cats: the two human numbers take the whole panel. */
+		steps_scale = fit_scale(steps_txt, 9, 4);
+		weight_scale = fit_scale(weight_txt, 5, 3);
+
+		/* Centre the pair as one block. */
+		y_steps = (EPD_HEIGHT - (7 * steps_scale + 8 + 7 * weight_scale)) / 2;
+		y_weight = y_steps + 7 * steps_scale + 8;
+	}
+
+	memset(fb, 0xff, sizeof(fb)); /* all white */
+
+	text_centered(cx, y_steps, steps_txt, steps_scale);
+	text_centered(cx, y_weight, weight_txt, weight_scale);
+
+	/* The cat block is laid out here, and only here, so its
+	 * geometry can never be read without being computed. A row is
+	 * drawn only once that cat's numbers are both known, and the
+	 * rows stack from the top so one missing collar does not leave
+	 * a hole in the middle of the panel. */
+	if (d->show_cats) {
+		const int cat_scale = 2;
+		const int label_x = 2;          /* names flush left */
+		const int weight_rx = 152;      /* weights end here */
+		const int steps_rx = EPD_WIDTH - 3; /* steps flush right */
+		int y_rule = y_weight + 7 * weight_scale + 5;
+		int y = y_rule + 4;
+		char buf[24];
+		int i;
+
+		for (int x = 6; x < EPD_WIDTH - 6; x++) {
+			set_px(x, y_rule, true);
+		}
+
+		for (i = 0; i < 2; i++) {
+			const bool shown = i == 0 ? d->rosy_seen : d->chucky_seen;
+			const char *name = i == 0 ? "Rosy" : "Chucky";
+			long wdeci = i == 0 ? d->rosy_avg_weight_deci
+					    : d->chucky_avg_weight_deci;
+			long steps = i == 0 ? d->rosy_steps : d->chucky_steps;
+
+			if (!shown) {
+				continue;
+			}
+
+			text_clip(label_x, y, name, cat_scale);
+			dashboard_fmt_weight(buf, sizeof(buf), wdeci);
+			text_right(weight_rx, y, buf, cat_scale);
+			snprintf(buf, sizeof(buf), "%ld", steps);
+			text_right(steps_rx, y, buf, cat_scale);
+
+			y += 7 * cat_scale + 3;
+		}
+	}
+
+	return draw_with_retry(display);
+}

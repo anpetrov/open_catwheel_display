@@ -64,7 +64,10 @@ static inline void on_mqtt_disconnect(void)
 static void on_mqtt_publish(struct mqtt_client *const client, const struct mqtt_evt *evt)
 {
 	int rc;
-	uint8_t payload[CONFIG_APP_MQTT_PAYLOAD_SIZE];
+	/* +1 for the null terminator below, which would otherwise
+	 * run off the end when a payload exactly fills the buffer.
+	 */
+	uint8_t payload[CONFIG_APP_MQTT_PAYLOAD_SIZE + 1];
 
 	rc = mqtt_read_publish_payload(client, payload,
 					CONFIG_APP_MQTT_PAYLOAD_SIZE);

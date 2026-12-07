@@ -571,22 +571,22 @@ int draw_text_basic(const char *s)
 /*
  * Dashboard, stacked and centred. With both cats present:
  *
- *   y  0.. 48   48            steps,  scale 7  (the headline)
- *   y 51.. 78   72.5 kg       weight, scale 4
- *   y 84        ---------     divider
- *   y 88..101   Rosy   4.2 kg     3200   \ scale 2, weight and
- *   y 104..117  Chucky 5.1 kg     4100   / steps in columns
+ *   y  0.. 48   12345          steps,  scale 7  (the headline)
+ *   y 51.. 78   5.322 kg       weight, scale 4
+ *   y 84        ---------      divider
+ *   y 88..101   Rosy   4.312 kg    3200   \ scale 2, weight and
+ *   y 105..118  Chucky 5.123 kg    4100   / steps in columns
  *
  * Steps is the largest because it is what the wheel measures and it
- * changes constantly; the weight sits directly under it as the second
- * half of the human reading, and the cats share the bottom band in the
- * small font, right-aligned in two columns so the numbers line up.
- * "kg" labels the weights, so no captions are needed and every pixel
- * of height can go to the digits.
+ * changes constantly; the weight sits directly under it as the other
+ * half of the reading, and the cats share the bottom band in the small
+ * font, right-aligned in two columns so the numbers line up. "kg"
+ * labels the weights, so no captions are needed and every pixel of
+ * height can go to the digits.
  *
- * Without the cats the two human numbers take the whole panel, and the
- * scales are picked to fill it; the steps scale also shrinks if the
- * number is too wide for the panel.
+ * Without the cats the two numbers take the whole panel, and the scales
+ * are picked to fill it; the steps scale also shrinks if the number is
+ * too wide for the panel.
  */
 int draw_dashboard(const struct dashboard_data *d)
 {
@@ -598,7 +598,7 @@ int draw_dashboard(const struct dashboard_data *d)
 	int cx = EPD_WIDTH / 2;
 
 	snprintf(steps_s, sizeof(steps_s), "%ld", (long)d->steps);
-	dashboard_fmt_weight(weight_s, sizeof(weight_s), d->weight_deci);
+	dashboard_fmt_weight(weight_s, sizeof(weight_s), d->weight_g);
 
 	/* A field no payload has ever carried shows as a placeholder,
 	 * and the scale is picked for the string actually drawn. */
@@ -612,7 +612,7 @@ int draw_dashboard(const struct dashboard_data *d)
 		y_steps = 0;
 		y_weight = 7 * steps_scale + 2;
 	} else {
-		/* No cats: the two human numbers take the whole panel. */
+		/* No cats: the two numbers take the whole panel. */
 		steps_scale = fit_scale(steps_txt, 9, 4);
 		weight_scale = fit_scale(weight_txt, 5, 3);
 
@@ -633,9 +633,16 @@ int draw_dashboard(const struct dashboard_data *d)
 	 * a hole in the middle of the panel. */
 	if (d->show_cats) {
 		const int cat_scale = 2;
-		const int label_x = 2;          /* names flush left */
-		const int weight_rx = 152;      /* weights end here */
-		const int steps_rx = EPD_WIDTH - 3; /* steps flush right */
+		/* Columns: names flush left, weights right-aligned at
+		 * x=182, steps flush right. "Chucky" is the longest
+		 * name and its last pixel is x=71, the widest weight
+		 * "99.999 kg" is 9 glyphs and starts at x=76, and
+		 * 5-digit steps start at x=195, so no column can reach
+		 * its neighbour.
+		 */
+		const int label_x = 2;
+		const int weight_rx = 182;
+		const int steps_rx = EPD_WIDTH - 3;
 		int y_rule = y_weight + 7 * weight_scale + 5;
 		int y = y_rule + 4;
 		char buf[24];
@@ -648,8 +655,8 @@ int draw_dashboard(const struct dashboard_data *d)
 		for (i = 0; i < 2; i++) {
 			const bool shown = i == 0 ? d->rosy_seen : d->chucky_seen;
 			const char *name = i == 0 ? "Rosy" : "Chucky";
-			long wdeci = i == 0 ? d->rosy_avg_weight_deci
-					    : d->chucky_avg_weight_deci;
+			long grams = i == 0 ? d->rosy_avg_weight_g
+					     : d->chucky_avg_weight_g;
 			long steps = i == 0 ? d->rosy_steps : d->chucky_steps;
 
 			if (!shown) {
@@ -657,7 +664,7 @@ int draw_dashboard(const struct dashboard_data *d)
 			}
 
 			text_clip(label_x, y, name, cat_scale);
-			dashboard_fmt_weight(buf, sizeof(buf), wdeci);
+			dashboard_fmt_weight(buf, sizeof(buf), grams);
 			text_right(weight_rx, y, buf, cat_scale);
 			snprintf(buf, sizeof(buf), "%ld", steps);
 			text_right(steps_rx, y, buf, cat_scale);

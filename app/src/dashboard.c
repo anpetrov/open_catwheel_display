@@ -1,12 +1,12 @@
 /*
  * Parsing for the Home Assistant dashboard payload.
  *
- * The numbers arrive as JSON numbers and are kept as decimal text
- * (JSON_TOK_OPAQUE) rather than floats: enabling
- * CONFIG_JSON_LIBRARY_FP_SUPPORT selects REQUIRES_FULL_LIBC and
- * CBPRINTF_FP_SUPPORT, a large image cost for a panel that shows
- * weights to one decimal place. So the digits are read by hand,
- * rounded to tenths in base 10 (exact, no binary rounding error), and
+ * Every number on the wire is a whole integer: step counts from the
+ * wheel, and weights in grams straight off the load cell, so 5322
+ * means 5.322 kg. Nothing here needs floating point, which matters
+ * because CONFIG_JSON_LIBRARY_FP_SUPPORT selects REQUIRES_FULL_LIBC and
+ * CBPRINTF_FP_SUPPORT -- a large image cost for three decimals that
+ * integer division produces exactly. So the digits are read by hand and
  * every later stage works on integers.
  */
 
@@ -19,10 +19,16 @@
 
 LOG_MODULE_REGISTER(dashboard, CONFIG_LOG_DEFAULT_LEVEL);
 
-/* Longest number we accept, and the most digits we are willing to
- * accumulate (keeps the accumulator well inside 64 bits). */
+/* Longest number text we accept, and the widest integer part (keeps the
+ * accumulator, and the value itself, well inside 32 bits). */
 #define MAX_TOKEN_LEN 32
-#define MAX_DIGITS 12
+#define MAX_INT_DIGITS 9
+
+/* Fraction digits tracked when a stray decimal is rounded to a whole
+ * gram. Six makes the rounding exact for any value that is not within a
+ * millionth of the halfway point, and lets a long template artifact
+ * like "5322.0000000001" through instead of rejecting the payload. */
+#define FRAC_LIMIT 1000000
 
 struct ha_dashboard {
 	struct json_obj_token steps;
@@ -36,8 +42,8 @@ struct ha_dashboard {
 /*
  * Each key is described twice, on the same struct member:
  *
- *   JSON_TOK_FLOAT   matches an unquoted number   72.5
- *   JSON_TOK_OPAQUE  matches a quoted string      "72.5"
+ *   JSON_TOK_FLOAT   matches an unquoted number   5322
+ *   JSON_TOK_OPAQUE  matches a quoted string      "5322"
  *
  * That pairing is not redundancy, it is what the library accepts:
  * equivalent_types() in lib/utils/json.c maps NUMBER only onto the
@@ -49,9 +55,7 @@ struct ha_dashboard {
  *
  * Neither type needs floating point: both just hand back the value's
  * text as a (start, length) token, which is why the image can stay off
- * CONFIG_JSON_LIBRARY_FP_SUPPORT -- that option selects REQUIRES_FULL_LIBC
- * and CBPRINTF_FP_SUPPORT for a panel that shows weights to one decimal
- * place. The digits are read by hand instead.
+ * CONFIG_JSON_LIBRARY_FP_SUPPORT. The digits are read by hand instead.
  *
  * obj_parse() tries the entries for a key in order and stops at the
  * first one that decodes, so the token ends up holding the text either
@@ -96,27 +100,29 @@ static bool is_ws(char c)
 }
 
 /*
- * Read a decimal number ("72", "-0.5", " 4.20 ") and return it as an
- * integer: tenths of the unit when @p tenth is set (tenths of a
- * kilogram), whole units otherwise (step counts).
+ * Read a number ("5322", "-7", " 4100.0 ") as an integer.
  *
- * Everything is computed in tenths in base 10, so rounding is exact and
- * there is no binary floating point anywhere in the image.
+ * @p allow_frac decides what a decimal point means. Weights allow it:
+ * a Home Assistant template that runs its value through round(0) hands
+ * back "5322.0", and throwing away the whole payload over a stray ".0"
+ * would be punishing. The fraction is then rounded to the nearest gram,
+ * half away from zero.
  *
- * A fractional step count is refused rather than truncated: HA feeding
- * the template a float by mistake should surface as a payload that does
- * not render, not as a step count that is quietly 10x out.
- * Exponential notation is refused for the same reason -- silently
- * rendering "4.2e1" as 4.2 is worse than leaving the panel alone and
- * putting an error in the log.
+ * Step counts refuse it: "4100.5" is not a rounding artifact, it is a
+ * template that is off by a factor of ten, and a payload that refuses
+ * to render plus an error in the log beats a plausible wrong number on
+ * the panel.
+ *
+ * Exponential notation and trailing junk ("5322 g") are refused for
+ * both -- reading "4.2e1" as 4 would be worse than falling back to
+ * drawing the payload as text.
  */
-static int parse_num(const char *s, size_t len, bool tenth, long *out)
+static int parse_num(const char *s, size_t len, bool allow_frac, long *out)
 {
 	const char *p = s, *end = s + len;
-	int64_t mant = 0, tenths;
-	int frac_digits = -1; /* -1 while still in the integer part */
+	int64_t whole = 0, frac = 0, frac_div = 1;
 	int digits = 0;
-	bool neg = false, seen_digit = false;
+	bool neg = false, seen_digit = false, in_frac = false;
 
 	while (p < end && is_ws(*p)) {
 		p++;
@@ -129,18 +135,22 @@ static int parse_num(const char *s, size_t len, bool tenth, long *out)
 
 	for (; p < end; p++) {
 		if (*p >= '0' && *p <= '9') {
-			if (++digits > MAX_DIGITS) {
-				return -EINVAL;
+			if (in_frac) {
+				if (frac_div < FRAC_LIMIT) {
+					frac = frac * 10 + (*p - '0');
+					frac_div *= 10;
+				}
+			} else {
+				if (++digits > MAX_INT_DIGITS) {
+					return -EINVAL;
+				}
+				whole = whole * 10 + (*p - '0');
 			}
-			mant = mant * 10 + (*p - '0');
 			seen_digit = true;
-			if (frac_digits >= 0) {
-				frac_digits++;
-			}
 			continue;
 		}
-		if (*p == '.' && frac_digits < 0) {
-			frac_digits = 0;
+		if (*p == '.' && !in_frac) {
+			in_frac = true;
 			continue;
 		}
 		if (is_ws(*p)) {
@@ -156,41 +166,34 @@ static int parse_num(const char *s, size_t len, bool tenth, long *out)
 		return -EINVAL;
 	}
 
-	/* Put the value in tenths, rounding half away from zero. */
-	if (frac_digits <= 1) {
-		tenths = mant * (frac_digits == 1 ? 1 : 10);
-	} else {
-		int64_t div = 1;
-
-		for (int i = 1; i < frac_digits; i++) {
-			div *= 10;
-		}
-		tenths = (mant + div / 2) / div;
-	}
-
-	if (!tenth) {
-		if (tenths % 10 != 0) {
+	/* The fraction is frac/frac_div, so it reaches half at
+	 * frac_div/2. Comparison rather than division keeps it exact. */
+	if (in_frac && frac != 0) {
+		if (!allow_frac) {
 			return -EINVAL;
 		}
-		tenths /= 10;
+		if (2 * frac >= frac_div) {
+			whole++;
+		}
 	}
 
-	if (tenths > INT32_MAX) {
+	if (whole > INT32_MAX) {
 		return -ERANGE;
 	}
 
-	*out = (long)(neg ? -tenths : tenths);
+	*out = (long)(neg ? -whole : whole);
 	return 0;
 }
 
-static int token_to_num(const struct json_obj_token *tok, bool tenth, long *out)
+static int token_to_num(const struct json_obj_token *tok, bool allow_frac,
+			long *out)
 {
 	if (tok->start == NULL || tok->length == 0 ||
 	    tok->length > MAX_TOKEN_LEN) {
 		return -EINVAL;
 	}
 
-	return parse_num(tok->start, tok->length, tenth, out);
+	return parse_num(tok->start, tok->length, allow_frac, out);
 }
 
 /*
@@ -203,7 +206,7 @@ static int token_to_num(const struct json_obj_token *tok, bool tenth, long *out)
  * worse than one that shows the raw payload instead.
  */
 static int take_num(int64_t got, enum field_index idx,
-		    const struct json_obj_token *tok, bool tenth,
+		    const struct json_obj_token *tok, bool allow_frac,
 		    const char *key, long *val, bool *seen)
 {
 	int rc;
@@ -212,7 +215,7 @@ static int take_num(int64_t got, enum field_index idx,
 		return 0;
 	}
 
-	rc = token_to_num(tok, tenth, val);
+	rc = token_to_num(tok, allow_frac, val);
 	if (rc != 0) {
 		LOG_ERR("bad number for \"%s\"", key);
 		return rc;
@@ -251,16 +254,17 @@ int dashboard_parse(char *payload, size_t len, struct dashboard_data *out)
 		return (int)got;
 	}
 
+	/* Weights allow a stray fraction, step counts do not. */
 	if (take_num(got, F_STEPS, &raw.steps, false, "steps",
 		     &d.steps, &d.has_steps) ||
 	    take_num(got, F_WEIGHT, &raw.weight, true, "weight",
-		     &d.weight_deci, &d.has_weight) ||
+		     &d.weight_g, &d.has_weight) ||
 	    take_num(got, F_ROSY_AVG_WEIGHT, &raw.rosy_avg_weight, true,
-		     "rosy_avg_weight", &d.rosy_avg_weight_deci, &rosy_w) ||
+		     "rosy_avg_weight", &d.rosy_avg_weight_g, &rosy_w) ||
 	    take_num(got, F_ROSY_STEPS, &raw.rosy_steps, false, "rosy_steps",
 		     &d.rosy_steps, &rosy_s) ||
 	    take_num(got, F_CHUCKY_AVG_WEIGHT, &raw.chucky_avg_weight, true,
-		     "chucky_avg_weight", &d.chucky_avg_weight_deci, &chucky_w) ||
+		     "chucky_avg_weight", &d.chucky_avg_weight_g, &chucky_w) ||
 	    take_num(got, F_CHUCKY_STEPS, &raw.chucky_steps, false,
 		     "chucky_steps", &d.chucky_steps, &chucky_s)) {
 		return -EINVAL;
@@ -289,15 +293,13 @@ int dashboard_parse(char *payload, size_t len, struct dashboard_data *out)
 	return 0;
 }
 
-void dashboard_fmt_weight(char *out, size_t out_len, long deci)
+void dashboard_fmt_weight(char *out, size_t out_len, long grams)
 {
-	bool neg = deci < 0;
-	long abs_deci = neg ? -deci : deci;
+	/* Negated as unsigned so the value cannot overflow on the way
+	 * through; parse_num bounds these fields anyway. */
+	unsigned long abs_g = grams < 0 ? 0UL - (unsigned long)grams :
+					  (unsigned long)grams;
 
-	if (abs_deci % 10 == 0) {
-		snprintf(out, out_len, "%s%ld kg", neg ? "-" : "", abs_deci / 10);
-	} else {
-		snprintf(out, out_len, "%s%ld.%ld kg", neg ? "-" : "",
-			 abs_deci / 10, abs_deci % 10);
-	}
+	snprintf(out, out_len, "%s%lu.%03lu kg", grams < 0 ? "-" : "",
+		 abs_g / 1000, abs_g % 1000);
 }

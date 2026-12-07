@@ -20,17 +20,18 @@
  * carried this", and the renderer draws a placeholder rather than the
  * uninitialised value.
  *
- * Weights are carried as tenths of a kilogram, never as floats: the
- * firmware runs without libc floating point (enabling it drags in the
- * full libc), so parsing rounds the decimal text to one digit and
- * everyone downstream, drawing included, works on integers.
+ * Everything is a whole number. The wheel reports steps and the load
+ * cell reports grams, so that is what the payload carries and what
+ * these fields hold -- weights are grams, and the renderer turns 5322
+ * into "5.322 kg" with integer division. No float reaches this file or
+ * leaves it, which is what keeps the image off floating point printf.
  */
 struct dashboard_data {
-	long steps;                    /* human steps, most recent */
-	long weight_deci;              /* human weight, most recent, kg*10 */
-	long rosy_avg_weight_deci;     /* kg*10 */
+	long steps;                    /* wheel steps, most recent */
+	long weight_g;                 /* weight, most recent, grams */
+	long rosy_avg_weight_g;        /* average over the day, grams */
 	long rosy_steps;               /* today */
-	long chucky_avg_weight_deci;   /* kg*10 */
+	long chucky_avg_weight_g;      /* average over the day, grams */
 	long chucky_steps;             /* today */
 
 	bool has_steps;                /* steps arrived in some payload */
@@ -60,6 +61,11 @@ bool dashboard_is_json(const char *payload, size_t len);
 /**
  * @brief Merge a JSON payload into a dashboard frame.
  *
+ * Numbers are whole integers. A weight may arrive with a stray
+ * fraction ("5322.0" out of a template that rounded it) and is then
+ * rounded to the nearest gram; a step count with a fraction is a
+ * mistake and fails the payload.
+ *
  * @param payload MQTT payload, NUL terminated
  * @param len     payload length, excluding the terminator
  * @param out     frame to merge into; fields the payload does not carry
@@ -73,10 +79,14 @@ bool dashboard_is_json(const char *payload, size_t len);
 int dashboard_parse(char *payload, size_t len, struct dashboard_data *out);
 
 /**
- * @brief Format tenths of a kilogram as "<n>.<d> kg".
+ * @brief Format whole grams as kilograms with three decimals.
+ *
+ * 5322 becomes "5.322 kg", 5000 becomes "5.000 kg": the trailing zeros
+ * are the point, they are what tells a 5 kg reading apart from a 5.123
+ * kg one at a glance.
  *
  * Shared with the display code, which also prints weights.
  */
-void dashboard_fmt_weight(char *buf, size_t size, long deci);
+void dashboard_fmt_weight(char *buf, size_t size, long grams);
 
 #endif /* __DASHBOARD_H__ */

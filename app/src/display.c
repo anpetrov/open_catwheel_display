@@ -669,7 +669,12 @@ static int wait_panel_idle_quiet(int timeout_ms, const char *what)
 
 	int rc = wait_panel_idle(&bw, 0, timeout_ms, false, what);
 
-	if (bw.highs > 0) {
+	/* Only on the way out: wait_panel_idle() already dumps the phases
+	 * when it times out, and this helper used to dump them a second
+	 * time, doubling every timeout block in the log. That is not
+	 * cosmetic -- the log runs in OVERFLOW mode over the network, so
+	 * dropped messages are the cost of redundant ones. */
+	if (rc == 0 && bw.highs > 0) {
 		busy_log_phases(&bw, what);
 	}
 	return rc;
@@ -1057,7 +1062,7 @@ static int fit_scale(const char *s, int max_scale, int min_scale)
  * If a draw paints correctly WITHOUT the partial step,
  * the trick can be dropped.
  */
-static void epd_power_off_budget(int busy_budget_ms)
+static int epd_power_off_budget(int busy_budget_ms, bool cut_even_if_busy)
 {
 	/* Runtime if, not #if: both paths stay compiled, so flipping a
 	 * knob can never hide a build error in the other one. */
@@ -1073,17 +1078,30 @@ static void epd_power_off_budget(int busy_budget_ms)
 		 * current, which is the price of a baseline. */
 		LOG_INF("power-off skipped (EPD_KEEP_POWERED): HAT stays on, "
 			"BUSY reads %d", gpio_pin_get_dt(&busy_gpio));
-		return;
+		return -EBUSY;
 	}
 
 	/* Never cut power mid-refresh: wait for BUSY to drop --
-	 * bounded, so a stuck BUSY cannot hang the app. If BUSY
-	 * is still high after the budget the refresh is dead anyway;
-	 * cut power and let the next power-on retry from clean.
+	 * bounded, so a stuck BUSY cannot hang the app.
 	 * (The old version waited here forever -- a stuck BUSY
-	 * hung the MQTT thread.) */
+	 * hung the MQTT thread.)
+	 *
+	 * What to do when the wait expires is the caller's decision, and it
+	 * is not a small one. Killing the rail while the controller is
+	 * driving waveforms leaves its boost capacitors charged and its
+	 * internals latched mid-operation; that is how a panel ends up
+	 * leaking current it will never stop leaking, and cutting power is
+	 * exactly what removes the only way to find out -- see the note on
+	 * the BUSY reading at the end of this function. */
 	if (wait_panel_idle_quiet(busy_budget_ms,
 				  "any update still in flight") < 0) {
+		if (!cut_even_if_busy) {
+			LOG_WRN("BUSY still high after %d ms -- leaving the HAT "
+				"on rather than cutting it mid-operation; the "
+				"first draw powers down after a verified "
+				"update", busy_budget_ms);
+			return -EBUSY;
+		}
 		LOG_WRN("power off with BUSY still high -- cutting power anyway");
 	}
 	gpio_pin_configure_dt(&rst_gpio, GPIO_DISCONNECTED);
@@ -1107,25 +1125,36 @@ static void epd_power_off_budget(int busy_budget_ms)
 
 	/* With RST released and the bus released, a real power-down
 	 * leaves BUSY undriven, and whatever pull EPD_BUSY_PULL
-	 * configures then holds it low. A high reading here means the
-	 * panel is still powering something -- the single most useful
-	 * number for telling "the HAT never came off" apart from "the
-	 * refresh died". */
+	 * configures then holds it low.
+	 *
+	 * What this CANNOT say is "the HAT is off". A powered, idle SSD1680
+	 * drives BUSY low too, so 0 is consistent with both, and it is the
+	 * reading to distrust whenever the current does not drop: the
+	 * question is what the panel's VCC pin measures, and only a meter
+	 * answers it. What a high reading here does say is unambiguous --
+	 * something is still driving that pin, so the rail has not fallen,
+	 * and the usual suspect is the MCU back-feeding the unpowered panel
+	 * through its input ESD diodes from CS/DC/SCK/MOSI (the
+	 * EPD_RELEASE_BUS experiment). */
 	nap(50, "rails to fall");
 	int level = gpio_pin_get_dt(&busy_gpio);
 
 	LOG_INF("RST disconnected: HAT powered off, pin not driven; BUSY now "
 		"reads %d (%s)", level,
-		level > 0 ? "STILL DRIVEN -- panel does not look powered off"
-			  : "low, as expected when nothing drives it");
+		level > 0 ? "STILL DRIVEN -- the rail has not fallen"
+			  : "low (does not prove the rail is down: an idle "
+			    "panel drives it low too)");
+	return 0;
 }
 
 void epd_power_off(void)
 {
 	/* After a draw: the update was just verified, so BUSY being low is a
-	 * fact we are entitled to wait for, and a refresh that is still
-	 * running deserves the long rope before we cut it off. */
-	epd_power_off_budget(5000);
+	 * fact we are entitled to wait for. Five seconds is the long rope,
+	 * and an update that has not finished by then is dead, so cutting it
+	 * off is the right call even though it breaks the mid-operation
+	 * rule -- there is nothing left to protect. */
+	epd_power_off_budget(5000, true);
 }
 
 /* Leave the HAT switched off from boot, not from the first draw.
@@ -1137,23 +1166,56 @@ void epd_power_off(void)
  * that is the largest single consumer between boots, and it was being paid
  * for the privilege of booting.
  *
- * Nothing has to be waited for here: every draw powers the HAT up, pulses a
- * reset and forces the profile (full_refresh(force_profile=true)), which is
- * exactly the state a cold panel arrives in, and it is the state every draw
- * has already been arriving in since power-off became the norm.
+ * Nothing here has to survive a stale panel: every draw powers the HAT up,
+ * pulses a reset and forces the profile (full_refresh(force_profile=true)),
+ * which is exactly the state a cold panel arrives in, and the state every
+ * draw has already been arriving in since power-off became the norm.
  *
  * APPLICATION/90, deliberately after CONFIG_DISPLAY_INIT_PRIORITY (85, also
  * APPLICATION): the driver has done its reset and its OTP waveform load by
  * then, and those registers die with the rail -- which is what the profile
  * forcing above is for, not a loss to work around.
  *
- * The BUSY budget is 1 s, not the 5 s a draw gets. A high BUSY right now is
- * a chip finishing its boot-from-OTP, which is over in tens of ms; a second
- * is generous, and boot is no place to spend five waiting on a pin. */
+ * The BUSY budget is the same 5 s a draw gets, and refusing to cut a busy
+ * panel is the point, not a nicety. The first version of this function used
+ * 1 s and cut the rail regardless, on the theory that a high BUSY that early
+ * is only a chip finishing its boot-from-OTP. It was wrong, and the reason is
+ * in the driver: ssd16xx_controller_init() ends with ssd16xx_update_display()
+ * -- a master activation, a real full refresh (drivers/display/ssd16xx.c).
+ * So BUSY is legitimately high for seconds at boot, and a 1 s budget was not
+ * tight, it was guaranteed to lose. The regression was immediate and
+ * permanent: BUSY high for the whole 1008 ms, the HAT killed mid-operation,
+ * idle current 36 uA -> 150 uA, still 150 uA after a clean verified draw.
+ * The controller had been left latched mid-waveform with its boost
+ * capacitors charged, and nothing after that could take it back down.
+ *
+ * So the rule this function now obeys: never cut the rail on a busy panel.
+ * 5 s of waiting costs about 10 mAs of LDO current -- nothing against a
+ * 36 uA budget -- and if it still times out the HAT simply stays on until
+ * the first draw powers it down after a verified update, which is the
+ * pre-existing behaviour and did reach 36 uA. A boot that reports LEFT ON
+ * is a boot worth looking at, hence the WRN from the callee.
+ *
+ * The ~2.5 s this adds to boot (the driver's own refresh) is paid on the
+ * main thread before main(), which is also why it is safe: draws only happen
+ * from the app thread after main() starts, so nothing can begin an update
+ * under this wait and have us cut its power.
+ */
 static int epd_boot_power_off(void)
 {
-	LOG_INF("boot: HAT stays off until the first draw needs it");
-	epd_power_off_budget(1000);
+	int64_t t0 = k_uptime_get();
+	int rc;
+
+	/* Logged first, because the line that follows is ~2.5 s later and the
+	 * gap needs a name in the log: it is the driver's init refresh. */
+	LOG_INF("boot: waiting out the driver's init refresh, then HAT off");
+	rc = epd_power_off_budget(5000, false);
+	/* ~2.5 s and "powered off" is the normal path. "LEFT ON" is not: the
+	 * panel never went idle, so the HAT stayed up and the first draw will
+	 * have to power it down properly. */
+	LOG_INF("boot: HAT %s after %lld ms",
+		rc == 0 ? "powered off" : "LEFT ON, BUSY never went idle",
+		k_uptime_get() - t0);
 	return 0;
 }
 

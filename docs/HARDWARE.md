@@ -54,16 +54,34 @@ Confirm against the [ME54BS01 datasheet](https://store.minewsemi.com/wp-content/
 before probing or cutting anything: **the nRF pin names above are the
 authoritative ones**, because they are what the overlay compiles.
 
-### The panel itself
+### The panel
 
 The overlay declares `compatible = "gooddisplay,gdey0213b74", "solomon,ssd1680"`
-with `width = <256>`, `height = <122>`, and a comment saying the real panel is
-250×122. `GDEY0213B74` is a 2.13" 212×104 part, so the compatible string and
-the geometry disagree. What actually runs is the geometry — both the driver's
-RAM/window setup and the app's framebuffer come from those two properties —
-plus the SSD1680 waveforms. `EPD_HEIGHT` rounds 122 down to a whole byte, so
-the framebuffer is 256×120 = 3840 bytes. Worth resolving before ordering a
-replacement panel, since the compatible string is what someone will search on.
+with `width = <250>`, `height = <122>`. The geometry is the vendor's; the
+compatible string is not, and both matter:
+
+- **The panel is the [Waveshare 2.13inch e-Paper HAT](https://www.waveshare.com/2.13inch-e-paper-hat.htm)**
+  — 250 × 122, IL3895 controller. `GDEY0213B74` in the compatible string is a
+  **212 × 104** Good Display part, and Waveshare's 2.13" family ships in both
+  sizes, so searching for that string buys the wrong panel. What the code
+  actually uses is `width`/`height` (the driver's RAM/window setup and the
+  app's framebuffer both read them) plus the SSD1680 waveforms; the SSD1680
+  and IL3895 command sets are close enough that this has always worked, which
+  is why the wrong string has never bitten.
+- **`width` is the source axis and it has to be 250.** It was 256 because the
+  SSD1680 drives up to 296 sources, so the driver's out-of-range check let it
+  through and nothing complained -- but columns 250..255 are beyond the glass.
+  The right-aligned fields (headline, cat weights, steps) were drawing off
+  the right edge of the panel, invisibly: every write returned 0 and no log
+  line can show a pixel that does not exist. If you re-widen it, the host
+  `sweep.py` is what catches it -- it read the panel back as text and saw
+  `100/300` arriving as `00/300`.
+- `height` 122 is not a multiple of 8. `EPD_HEIGHT` rounds it down to 120 and
+  the driver clears the 16th RAM page so the two unused gates stay white, so
+  the framebuffer is 250 × 120 = 3750 bytes. A non-multiple-of-8 width is
+  fine -- `ssd16xx_clear_cntlr_mem()` writes exactly `width` bytes per page --
+  but it *is* a trap for anything that dumps the framebuffer as a PBM, where
+  rows are padded to a byte boundary.
 
 ## Power
 
@@ -122,8 +140,8 @@ without re-checking this page.**
 
 **2. `display_write()` returning 0 proves nothing.** It means the MCU's FIFO
 drained. All bytes go out one pad, there is no readback, and the panel has no
-interrupt line other than BUSY. Timing is the only cheap truth: 3840 bytes
-over a 1 MHz SPI is ~31 ms of wire time, so a `display_write` that returns in
+interrupt line other than BUSY. Timing is the only cheap truth: 3750 bytes
+over a 1 MHz SPI is ~30 ms of wire time, so a `display_write` that returns in
 no time at all did not move the frame.
 
 ## Low power: how 40 µA is reached

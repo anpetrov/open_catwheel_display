@@ -15,8 +15,17 @@
             compatible = "gooddisplay,gdey0213b74", "solomon,ssd1680";
             reg = <0>;
             mipi-max-frequency = <1000000>;
-            /* width must be a multiple of 8, real panel is 250x122 */
-            width = <256>;
+            /* Vendor spec: Waveshare 2.13inch e-Paper HAT
+             * (https://www.waveshare.com/2.13inch-e-paper-hat.htm) is
+             * 250 x 122. Not 256 -- the controller (an SSD1680-class part,
+             * Waveshare lists an IL3895) drives up to 296 x 176, so the
+             * driver's out-of-range check lets 256 through and the extra 6
+             * columns were simply beyond the glass: right-aligned content
+             * drew off the right edge of the panel. width is the source
+             * axis, so it must be the 250; height is the gate axis, and
+             * 122 is not a multiple of 8, which the driver handles (it
+             * clears the 16th page so the two unused gates stay white). */
+            width = <250>;
             height = <122>;
             busy-gpios = <&gpio2 6 GPIO_ACTIVE_HIGH>; /* your BUSY pin */
             tssv = <0x80>;

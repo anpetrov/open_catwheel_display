@@ -969,7 +969,16 @@ static void text_clip(int x, int y, const char *s, int scale)
 /* Centred on cx horizontally, top edge at y. */
 static void text_centered(int cx, int y, const char *s, int scale)
 {
-	text_clip(cx - (int)strlen(s) * 6 * scale / 2, y, s, scale);
+	/* The painted span is n*6*scale - scale: the trailing 1 px
+	 * inter-character gap after the last glyph is advance, not ink, and
+	 * text_right() below subtracts exactly that. Centring on the advance
+	 * width instead -- which this did -- biased every centred string
+	 * scale/2 px to the left, 3 px at the headline's scale 6. At 256 px
+	 * that was invisible; at the panel's real 250 it walked the leading
+	 * digit of "100/300" off the left edge, where text_clip() drops a
+	 * glyph whole rather than smearing it into the next VTILED page --
+	 * so the panel read "00/300". Host sweep.py catches it. */
+	text_clip(cx - ((int)strlen(s) * 6 * scale - scale) / 2, y, s, scale);
 }
 
 /* Right-aligned so its last pixel column lands on rx. */

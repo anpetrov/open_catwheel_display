@@ -26,9 +26,55 @@ static const struct gpio_dt_spec dc_gpio =
 static const struct device *const epd_spi = DEVICE_DT_GET(DT_NODELABEL(spi22));
 
 /* Release the whole SPI bus when the HAT is "powered off", so the
- * only thing that can hold the panel alive is gone. Set to 0 to
- * compare against the old behaviour. */
-#define EPD_RELEASE_BUS 1
+ * only thing that can hold the panel alive is gone.
+ *
+ * Turned off on 2026-12-07: SUSPEND returned 0, but the matching
+ * RESUME came back -EALREADY ("already in the active state"), so the
+ * SPI driver never considered itself suspended, and both writes
+ * timed the same as before. It was not the lever it looked like, and
+ * a diagnostic that changes nothing while adding two failure modes
+ * is worse than no diagnostic. */
+#define EPD_RELEASE_BUS 0
+
+/* How BUSY is terminated: 0 = no pull (what the ssd16xx driver's own
+ * init uses), 1 = pull-down, 2 = pull-up.
+ *
+ * The pull-down added in the previous commit is the newest thing to
+ * touch this pin, and every BUSY window in the log that followed --
+ * the boot pulse after reset, the profile-forcing update, the full
+ * update, and the 5 s idle window before it -- turned into a ragged
+ * ~80% duty wave with phases of 10 to 70 ms. BUSY high for 60 s in
+ * eight-plus phases is not a refresh: a real one is one long phase.
+ * A weak or open-drain output driving into a ~13 k internal
+ * pull-down sits near the input threshold and reads as noise, which
+ * makes the measurement itself a suspect for the observation. The
+ * pull is therefore a knob, and busy_pin_scan() decides it. */
+#define EPD_BUSY_PULL 0
+
+/* Diagnostic baseline, both of these together: never cut VCC between
+ * draws (RST is still pulsed, so the controller still starts from a
+ * known state), and let one refresh run on a fixed timer instead of
+ * on BUSY.
+ *
+ * The point is to get ONE paint by removing every variable that is
+ * not the panel itself: no LDO ramp 150 ms before each activation, no
+ * power pulled mid-waveform, no dependence on a signal we cannot yet
+ * trust. Either the panel paints -- which proves the panel, the
+ * wiring and the rail are fine and that every BUSY conclusion in this
+ * session has been about a signal we could not read -- or it does
+ * not, and then no amount of BUSY work will ever fix this and the
+ * meter goes on HAT VCC instead. */
+#define EPD_KEEP_POWERED 1
+#define EPD_BLIND_REFRESH 1
+#define EPD_BLIND_WAIT_MS 5000
+
+#if EPD_BUSY_PULL == 1
+#define EPD_BUSY_PULL_FLAGS GPIO_PULL_DOWN
+#elif EPD_BUSY_PULL == 2
+#define EPD_BUSY_PULL_FLAGS GPIO_PULL_UP
+#else
+#define EPD_BUSY_PULL_FLAGS 0
+#endif
 
 /*
  * BUSY is the only signal that comes back from the panel, and
@@ -225,6 +271,58 @@ static void busy_log_phases(const struct busy_watch *bw, const char *what)
 	if (bw->phases >= BUSY_MAX_PHASES) {
 		LOG_INF("   (phase list capped at %d)", BUSY_MAX_PHASES);
 	}
+}
+
+/* Prove the wire is connected before trusting a single reading from
+ * it. A pin driven by a real output reads the same with any pull; a
+ * pin nothing drives follows whichever pull is configured, and a pin
+ * sitting near the threshold because a weak driver fights the pull
+ * reads a duty cycle out of nothing. Without this test, four separate
+ * BUSY readings in this session have been argued about as though they
+ * were the panel's state -- and the one time the pin was known
+ * unambiguous (right after power-off) it read low every time, which
+ * is what a pull-down does to a pin nothing drives.
+ *
+ * Runs at ~2 ms per sample; three pulls is ~360 ms. */
+static void busy_pin_scan(const char *when)
+{
+	static const struct {
+		const char *name;
+		int flags;
+	} pulls[] = {
+		{ "no pull", 0 },
+		{ "pull-down", GPIO_PULL_DOWN },
+		{ "pull-up", GPIO_PULL_UP },
+	};
+
+	for (size_t i = 0; i < ARRAY_SIZE(pulls); i++) {
+		int rc = gpio_pin_configure_dt(&busy_gpio,
+					       GPIO_INPUT | pulls[i].flags);
+		int high = 0;
+		const int n = 60;
+
+		for (int s = 0; s < n; s++) {
+			int level = gpio_pin_get_dt(&busy_gpio);
+
+			if (level < 0) {
+				LOG_ERR("BUSY read failed during scan: %d",
+					level);
+				break;
+			}
+			if (level > 0) {
+				high++;
+			}
+			k_usleep(2000);
+		}
+		LOG_INF("BUSY scan (%s, %s): %d/%d high (configure %d)", when,
+			pulls[i].name, high, n, rc);
+	}
+
+	int rc = gpio_pin_configure_dt(&busy_gpio,
+				       GPIO_INPUT | EPD_BUSY_PULL_FLAGS);
+
+	LOG_INF("BUSY back to input|pull=%d for the run: %d", EPD_BUSY_PULL,
+		rc);
 }
 
 /* Watch BUSY for a fixed window without acting on it -- used to
@@ -612,7 +710,6 @@ static int fit_scale(const char *s, int max_scale, int min_scale)
 /*
  * RST as a power switch -- the easy version, no PM hooks.
  *
- *
  * "Not driving the pin when we are not drawing" is an app-level
  * job, not a Zephyr PM job: no CONFIG_PM, no pm_notifier, no
  * state locks, no callbacks running with interrupts locked.
@@ -682,6 +779,23 @@ static int fit_scale(const char *s, int max_scale, int min_scale)
  */
 void epd_power_off(void)
 {
+	/* Runtime if, not #if: both paths stay compiled, so flipping a
+	 * knob can never hide a build error in the other one. */
+	if (EPD_KEEP_POWERED) {
+		/* Diagnostic baseline. RST is what gates the HAT's LDO,
+		 * so leaving it connected keeps VCC up between draws and
+		 * takes the whole power path out of the experiment: no
+		 * rail ramping under the first activation, no VCC removed
+		 * while the panel is mid-waveform, no half-powered
+		 * controller. epd_power_on() still pulses a hardware
+		 * reset, so the controller itself starts from a known
+		 * state every draw. Costs about 2 mA of HAT quiescent
+		 * current, which is the price of a baseline. */
+		LOG_INF("power-off skipped (EPD_KEEP_POWERED): HAT stays on, "
+			"BUSY reads %d", gpio_pin_get_dt(&busy_gpio));
+		return;
+	}
+
 	/* Never cut power mid-refresh: wait for BUSY to drop --
 	 * bounded, so a stuck BUSY cannot hang the app. If BUSY
 	 * is still high after 5 s the refresh is dead anyway;
@@ -711,11 +825,11 @@ void epd_power_off(void)
 #endif
 
 	/* With RST released and the bus released, a real power-down
-	 * leaves BUSY undriven, and the pull-down below holds it
-	 * low. A high reading here means the panel is still
-	 * powering something -- the single most useful number for
-	 * telling "the HAT never came off" apart from "the refresh
-	 * died". */
+	 * leaves BUSY undriven, and whatever pull EPD_BUSY_PULL
+	 * configures then holds it low. A high reading here means the
+	 * panel is still powering something -- the single most useful
+	 * number for telling "the HAT never came off" apart from "the
+	 * refresh died". */
 	nap(50, "rails to fall");
 	int level = gpio_pin_get_dt(&busy_gpio);
 
@@ -729,36 +843,42 @@ void epd_power_on(void)
 {
 	int64_t t0 = k_uptime_get();
 
-#if EPD_RELEASE_BUS
-	/* Undo epd_power_off() before anything touches the bus. The
-	 * DC pin is configured by the mipi_dbi-spi driver at boot
-	 * (GPIO_OUTPUT); restore exactly that so its own
-	 * gpio_pin_set_dt() calls keep working. */
-	int bus = pm_device_action_run(epd_spi, PM_DEVICE_ACTION_RESUME);
-	int dc = gpio_pin_configure_dt(&dc_gpio, GPIO_OUTPUT);
+	if (EPD_RELEASE_BUS) {
+		/* Undo epd_power_off() before anything touches the bus.
+		 * The DC pin is configured by the mipi_dbi-spi driver at
+		 * boot (GPIO_OUTPUT); restore exactly that so its own
+		 * gpio_pin_set_dt() calls keep working. -EALREADY means
+		 * the SPI driver already considers itself active, which
+		 * is the state wanted anyway. */
+		int bus = pm_device_action_run(epd_spi,
+					       PM_DEVICE_ACTION_RESUME);
+		int dc = gpio_pin_configure_dt(&dc_gpio, GPIO_OUTPUT);
 
-	if (bus < 0 || dc < 0) {
-		LOG_WRN("bus restore on power-on failed: spim resume %d, dc %d",
-			bus, dc);
+		if ((bus < 0 && bus != -EALREADY) || dc < 0) {
+			LOG_WRN("bus restore on power-on failed: spim resume "
+				"%d, dc %d", bus, dc);
+		}
 	}
-#endif
 
-	/* The driver configures BUSY as a bare input at init, with no
-	 * pull (gpio_nrfx get_pull() -> NOPULL), and the SSD1680
-	 * tri-states BUSY whenever it is not refreshing -- and always,
-	 * while unpowered. A floating input then reads whatever the
-	 * neighbouring SCK/MOSI traces couple into it, so "BUSY high"
-	 * can mean "busy" or mean "noise". A pull-down gives the
-	 * undriven case a defined level: high now means the panel is
-	 * actively driving it. (Pull-down, not pull-up: BUSY is
-	 * active high.) */
+	/* BUSY's termination is a knob, not a decision -- see
+	 * EPD_BUSY_PULL. The ssd16xx driver's own init uses a bare
+	 * input; the pull-down added last commit may itself be loading
+	 * a weak BUSY driver into noise; and a genuinely open-drain
+	 * BUSY needs a pull-UP, which would invert every reading we
+	 * have taken. busy_pin_scan() settles it, so run it once here,
+	 * before RST is touched: with the panel idle, what the three
+	 * pulls read is the baseline every refresh reading afterwards
+	 * gets compared against. */
 	static bool busy_configured;
 
 	if (!busy_configured) {
 		int cfg = gpio_pin_configure_dt(&busy_gpio,
-						GPIO_INPUT | GPIO_PULL_DOWN);
+						GPIO_INPUT |
+						EPD_BUSY_PULL_FLAGS);
 
-		LOG_INF("BUSY pin configured input|pull-down: %d", cfg);
+		LOG_INF("BUSY pin configured input|pull=%d: %d",
+			EPD_BUSY_PULL, cfg);
+		busy_pin_scan("first power-on, panel idle");
 		busy_configured = true;
 	}
 
@@ -881,8 +1001,11 @@ static int full_refresh(const struct device *disp, bool force_profile)
 		busy_watch_start(&bw);
 		ret = wait_panel_idle(&bw, 500, 5000, true,
 				      "profile-forcing partial update");
-		busy_log_phases(&bw, "profile-forcing partial update");
-		if (ret < 0) {
+		if (ret == 0) {
+			busy_log_phases(&bw, "profile-forcing partial update");
+		} else {
+			/* The phases are already in wait_panel_idle's
+			 * error line; do not dump them a second time. */
 			LOG_WRN("proceeding regardless -- the profile reset "
 				"below happens either way");
 		}
@@ -898,6 +1021,35 @@ static int full_refresh(const struct device *disp, bool force_profile)
 		return ret;
 	}
 	display_blanking_off(disp);
+
+	if (EPD_BLIND_REFRESH) {
+		/* One refresh with BUSY as an observer only: watch the
+		 * pin for the statistics, act on nothing at all, and let
+		 * the update take the time a full update needs. Every
+		 * conclusion in this session has been drawn from that
+		 * one pin; this is the run where nothing depends on it.
+		 *
+		 * "ok" here means "the commands went out and the panel
+		 * was left alone for the whole update", NOT "the panel
+		 * painted" -- only the panel can answer that one. */
+		struct busy_watch bw;
+
+		busy_watch_start(&bw);
+		(void)busy_wait_level(&bw, 0, EPD_BLIND_WAIT_MS,
+				      EPD_BLIND_WAIT_MS);
+		/* Same pin, three terminations, while the panel is
+		 * supposedly driving it. If the duty cycle follows the
+		 * pull, nothing is driving it and the refresh readings
+		 * were never the panel talking. */
+		busy_pin_scan("mid blind wait, panel supposedly updating");
+		nap(200, "panel to settle after the blind update");
+		LOG_INF("blind refresh: waited %d ms after activation without "
+			"consulting BUSY; BUSY high in %d/%d samples over "
+			"%lld ms", EPD_BLIND_WAIT_MS, bw.highs, bw.samples,
+			k_uptime_get() - bw.t0);
+		return 0;
+	}
+
 	LOG_INF("full refresh triggered, waiting for BUSY");
 	return wait_refresh_done();
 }

@@ -111,13 +111,14 @@ static void fill_rect(int x0, int y0, int x1, int y1, bool black)
 }
 
 /*
- * Full printable ASCII 5x7 font -- Adafruit's classic
- * glcdfont, 95 glyphs (0x20 space .. 0x7E tilde), 5 bytes
- * each, one byte per column, bit 0 = top row, bit 6 =
- * bottom row. 475 bytes in flash, no RAM, no Kconfig.
- * Each glyph is labelled with its character, so the
- * table reads as a table; glyph_for() looks a
- * character up by linear search.
+ * Full printable ASCII font -- Adafruit's classic glcdfont, 95 glyphs
+ * (0x20 space .. 0x7E tilde), 5 bytes each, one byte per column, bit 0
+ * = top row. The cell is 5 x 8: rows 0..6 carry the body of every
+ * glyph, and row 7 (bit 7) is the descender row that ",", "g", "p",
+ * "q" and "y" need -- skipping it draws "g" as "q", "p" with a stubby
+ * stem and "y" as a "v" with a loose leg. 475 bytes in flash, no RAM,
+ * no Kconfig. Each glyph is labelled with its character, so the table
+ * reads as a table; glyph_for() looks a character up by linear search.
  */
 struct glyph5x7 {
 	char c;
@@ -240,7 +241,8 @@ static void draw_char(int x, int y, char c, int scale)
 		return;
 	}
 	for (int col = 0; col < 5; col++) {
-		for (int row = 0; row < 7; row++) {
+		/* 8 rows: row 7 is the descender used by , g p q y. */
+		for (int row = 0; row < 8; row++) {
 			if (g[col] & (1U << row)) {
 				fill_rect(x + col * scale, y + row * scale,
 					  x + col * scale + scale - 1,
@@ -260,8 +262,11 @@ static void draw_char(int x, int y, char c, int scale)
 static void text_clip(int x, int y, const char *s, int scale)
 {
 	while (*s) {
+		/* The cell is 8 rows tall (row 7 is the descender), so the
+		 * last painted row is y + 8*scale - 1.
+		 */
 		if (x >= 0 && x + 5 * scale < EPD_WIDTH &&
-		    y >= 0 && y + 7 * scale < EPD_HEIGHT) {
+		    y >= 0 && y + 8 * scale <= EPD_HEIGHT) {
 			draw_char(x, y, *s, scale);
 		}
 		x += 6 * scale;
@@ -564,7 +569,7 @@ int draw_text_basic(const char *s)
 	int scale = fit_scale(s, 6, 1);
 
 	memset(fb, 0xff, sizeof(fb)); /* all white */
-	text_centered(EPD_WIDTH / 2, (EPD_HEIGHT - 7 * scale) / 2, s, scale);
+	text_centered(EPD_WIDTH / 2, (EPD_HEIGHT - 8 * scale) / 2, s, scale);
 	return draw_with_retry(display);
 }
 
@@ -572,10 +577,11 @@ int draw_text_basic(const char *s)
  * Dashboard, stacked and centred. With both cats present:
  *
  *   y  0.. 48   12345          steps,  scale 7  (the headline)
- *   y 51.. 78   5.322 kg       weight, scale 4
+ *   y 51.. 78   5.322 kg       weight, scale 4    (descenders 79..80)
  *   y 84        ---------      divider
- *   y 88..101   Rosy   4.312 kg    3200   \ scale 2, weight and
- *   y 105..118  Chucky 5.123 kg    4100   / steps in columns
+ *   y  87..100  Rosy   4.312 kg    3200   \ scale 2, weight and
+ *   y104..117   Chucky 5.123 kg    4100   / steps in columns
+ *   (descenders 101..102 and 118..119)
  *
  * Steps is the largest because it is what the wheel measures and it
  * changes constantly; the weight sits directly under it as the other
@@ -583,6 +589,13 @@ int draw_text_basic(const char *s)
  * font, right-aligned in two columns so the numbers line up. "kg"
  * labels the weights, so no captions are needed and every pixel of
  * height can go to the digits.
+ *
+ * Lines are spaced for the 7 body rows of the font, and the descender
+ * row drops into the gap under each line -- every gap here is at least
+ * two rows at that line's scale. The one line that could not spare
+ * seven rows is the headline, which is a step count: digits and the
+ * "--" placeholder have no descenders, so nothing reaches for rows
+ * 49..55. Give that line letters and it will need more room.
  *
  * Without the cats the two numbers take the whole panel, and the scales
  * are picked to fill it; the steps scale also shrinks if the number is
@@ -644,7 +657,14 @@ int draw_dashboard(const struct dashboard_data *d)
 		const int weight_rx = 182;
 		const int steps_rx = EPD_WIDTH - 3;
 		int y_rule = y_weight + 7 * weight_scale + 5;
-		int y = y_rule + 4;
+		/* Rows are laid out on a 7-row stride with the glyph's
+		 * 8th (descender) row falling into the gap below it.
+		 * Three rows under the rule, not four, so the lower
+		 * cat row's descenders -- the tail of "y" in Chucky, the
+		 * bowl of "g" in kg -- end on y=119, the panel's last
+		 * row, instead of running off it.
+		 */
+		int y = y_rule + 3;
 		char buf[24];
 		int i;
 

@@ -358,6 +358,39 @@ static void busy_pin_scan(const char *when)
  * if the HAT is driving it, a low-vs-high fight for microseconds is
  * tolerable, an unknown-vs-unknown fight is not worth it.
  */
+/* Physical level helpers.
+ *
+ * The first version of this test used gpio_pin_get_dt()/gpio_pin_set_dt(),
+ * which work in LOGICAL levels: they XOR in the devicetree's ACTIVE_LOW.
+ * BUSY and DC are ACTIVE_HIGH, CS and RST are ACTIVE_LOW, so the same test
+ * printed two different truths about four identical pads -- CS looked like it
+ * "ignored its pulls" (40/40 high with pull-down, 0/40 with pull-up) when it
+ * was in fact behaving perfectly and the pulls were being reported inverted.
+ * Everything here speaks in pad voltages.
+ */
+static bool pad_is_inverted(const struct gpio_dt_spec *sp)
+{
+	return (sp->dt_flags & GPIO_ACTIVE_LOW) != 0;
+}
+
+static void pad_drive_phys(const struct gpio_dt_spec *sp, bool high)
+{
+	(void)gpio_pin_set_dt(sp, pad_is_inverted(sp) ? !high : high);
+}
+
+static int pad_read_phys(const struct gpio_dt_spec *sp)
+{
+	int level = gpio_pin_get_dt(sp);
+
+	if (level < 0) {
+		return level;
+	}
+	if (pad_is_inverted(sp)) {
+		level = !level;
+	}
+	return level;
+}
+
 static int pad_high_samples(const struct gpio_dt_spec *sp, int pull, int n)
 {
 	int rc = gpio_pin_configure_dt(sp, GPIO_INPUT | pull);
@@ -370,7 +403,7 @@ static int pad_high_samples(const struct gpio_dt_spec *sp, int pull, int n)
 	int high = 0;
 
 	for (int i = 0; i < n; i++) {
-		int level = gpio_pin_get_dt(sp);
+		int level = pad_read_phys(sp);
 
 		if (level < 0) {
 			LOG_ERR("pad: read failed (%d)", level);
@@ -384,14 +417,115 @@ static int pad_high_samples(const struct gpio_dt_spec *sp, int pull, int n)
 	return high;
 }
 
+/* Talking to the pad with nothing in between.
+ *
+ * gpio_pin_set() is not the SoC driving a pad; on this chip it is GPIOTE
+ * driving a pad whenever the pin has a channel allocated (gpio_nrfx.c
+ * configures every output through nrfx_gpiote_output_configure(), and
+ * nrfx_gpiote_pin_write() from then on). That is fine, and it is why a pad
+ * that "does not follow its own output" is ambiguous: it could be the pad, or
+ * it could be the layer above it. Register values settle it.
+ *
+ * configure(GPIO_DISCONNECTED) frees the pin's GPIOTE channel and lets go, so
+ * what follows is OUT/IN/DIR/PIN_CNF written by this file alone.
+ */
+struct nrf_gpio_regs {
+	volatile uint32_t OUT;       /* 0x00 */
+	volatile uint32_t OUTSET;    /* 0x04 */
+	volatile uint32_t OUTCLR;    /* 0x08 */
+	volatile uint32_t IN;        /* 0x0c */
+	volatile uint32_t DIR;       /* 0x10 */
+	volatile uint32_t DIRSET;    /* 0x14 */
+	volatile uint32_t DIRCLR;    /* 0x18 */
+	volatile uint32_t reserved0;
+	volatile uint32_t LATCH;     /* 0x20 */
+	volatile uint32_t DETECTMODE;/* 0x24 */
+	volatile uint32_t reserved1[22];
+	volatile uint32_t PIN_CNF[32]; /* 0x80 */
+};
+
+/* PIN_CNF fields, nRF54L15. */
+#define PAD_CNF_DIR_POS   0
+#define PAD_CNF_INPUT_POS 1
+#define PAD_CNF_PULL_POS  2
+#define PAD_CNF_PULL_MSK  (0x3U << PAD_CNF_PULL_POS)
+#define PAD_PULL_NONE     0x0U
+#define PAD_PULL_DOWN     0x1U
+#define PAD_PULL_UP       0x3U
+
+static volatile struct nrf_gpio_regs *pad_regs(const struct gpio_dt_spec *sp)
+{
+	if (sp->port == DEVICE_DT_GET(DT_NODELABEL(gpio1))) {
+		return (volatile struct nrf_gpio_regs *)
+			(uintptr_t)DT_REG_ADDR(DT_NODELABEL(gpio1));
+	}
+	return (volatile struct nrf_gpio_regs *)
+		(uintptr_t)DT_REG_ADDR(DT_NODELABEL(gpio2));
+}
+
+static void pad_reg_probe(const char *name, const struct gpio_dt_spec *sp)
+{
+	volatile struct nrf_gpio_regs *regs = pad_regs(sp);
+	const uint32_t bit = BIT(sp->pin);
+	const uint32_t cnf_no_pull = ~(PAD_CNF_PULL_MSK);
+	uint32_t cnf;
+	int hi, lo, pd, pu;
+
+	(void)gpio_pin_configure_dt(sp, GPIO_DISCONNECTED);
+
+	/* Output, input buffer connected (INPUT field 0 = connect). */
+	regs->DIRSET = bit;
+	regs->PIN_CNF[sp->pin] &= ~BIT(PAD_CNF_INPUT_POS);
+
+	regs->OUTSET = bit;
+	k_usleep(50);
+	hi = (regs->IN & bit) ? 1 : 0;
+	cnf = regs->PIN_CNF[sp->pin];
+
+	regs->OUTCLR = bit;
+	k_usleep(50);
+	lo = (regs->IN & bit) ? 1 : 0;
+
+	/* Pulls, on a pad we have just stopped driving. */
+	regs->DIRCLR = bit;
+	cnf = regs->PIN_CNF[sp->pin] & cnf_no_pull;
+	regs->PIN_CNF[sp->pin] = cnf | (PAD_PULL_DOWN << PAD_CNF_PULL_POS);
+	k_usleep(50);
+	pd = (regs->IN & bit) ? 1 : 0;
+
+	regs->PIN_CNF[sp->pin] = cnf | (PAD_PULL_UP << PAD_CNF_PULL_POS);
+	k_usleep(50);
+	pu = (regs->IN & bit) ? 1 : 0;
+
+	regs->PIN_CNF[sp->pin] = cnf;
+
+	LOG_INF("raw %s P%d.%02d: OUT1->IN %d, OUT0->IN %d, pull-down->IN %d, pull-up->IN %d | CNF=0x%08x IN=0x%08x DIR=0x%08x OUT=0x%08x",
+		name, (int)(sp->port == DEVICE_DT_GET(DT_NODELABEL(gpio1)) ? 1 : 2),
+		sp->pin, hi, lo, pd, pu,
+		regs->PIN_CNF[sp->pin], regs->IN, regs->DIR, regs->OUT);
+
+	/* The four readings that must be 1, 0, 0, 1 for a pad that obeys the
+	 * SoC. Anything else is a pad, a net or a bond wire, not a driver. */
+	if (hi == 0 || lo == 1) {
+		LOG_WRN("%s: OUT register says %s but the pad reads %d -- "
+			"the SoC's own output stage is not reaching this pad",
+			name, hi ? "low" : "high", hi ? lo : hi);
+	}
+	if (hi && lo && (pd == 1 || pu == 0)) {
+		LOG_WRN("%s: pad tracks its OUT register but ignores its own "
+			"pulls (pd=%d pu=%d): something external is holding it",
+			name, pd, pu);
+	}
+}
+
 static void pad_selftest_one(const char *name, const struct gpio_dt_spec *sp,
 			     bool drive_high)
 {
 	const int n = 40;
 
-	/* gpio_pin_configure_dt() ORs in the devicetree flags, so the
-	 * pin's ACTIVE_LOW/ACTIVE_HIGH polarity is kept: logical values
-	 * go in and logical values come back out. */
+	/* DIR=output with the input buffer connected: nrf_gpio_pin_read()
+	 * then reports the pad, not the OUT register. Levels below are
+	 * physical, so ACTIVE_LOW pins are comparable with ACTIVE_HIGH ones. */
 	int rc = gpio_pin_configure_dt(sp, GPIO_OUTPUT | GPIO_INPUT);
 
 	if (rc < 0) {
@@ -400,16 +534,16 @@ static void pad_selftest_one(const char *name, const struct gpio_dt_spec *sp,
 		return;
 	}
 
-	gpio_pin_set_dt(sp, 0);
+	pad_drive_phys(sp, false);
 	k_usleep(200);
-	int lo = gpio_pin_get_dt(sp);
+	int lo = pad_read_phys(sp);
 	int hi = lo;
 
 	if (drive_high) {
-		gpio_pin_set_dt(sp, 1);
+		pad_drive_phys(sp, true);
 		k_usleep(200);
-		hi = gpio_pin_get_dt(sp);
-		gpio_pin_set_dt(sp, 0);
+		hi = pad_read_phys(sp);
+		pad_drive_phys(sp, false);
 		k_usleep(200);
 	}
 
@@ -417,7 +551,7 @@ static void pad_selftest_one(const char *name, const struct gpio_dt_spec *sp,
 	int pd = pad_high_samples(sp, GPIO_PULL_DOWN, n);
 	int pu = pad_high_samples(sp, GPIO_PULL_UP, n);
 
-	LOG_INF("pad selftest %s: out0 read %d, out1 read %d; of %d samples high: nopull %d, pull-down %d, pull-up %d",
+	LOG_INF("pad selftest %s: drive-low read %d, drive-high read %d; of %d samples high: nopull %d, pull-down %d, pull-up %d",
 		name, lo, hi, n, np, pd, pu);
 
 	if (lo != 0 || (drive_high && hi != 1)) {
@@ -428,12 +562,14 @@ static void pad_selftest_one(const char *name, const struct gpio_dt_spec *sp,
 	} else if (pd > n / 4 || pu < 3 * n / 4) {
 		LOG_WRN("pad %s ignores its internal pulls while nothing but "
 			"us drives it (%d/%d high with pull-down, %d/%d with "
-			"pull-up): something external holds it, or PIN_CNF "
-			"never reached the pad", name, pd, n, pu, n);
+			"pull-up): something external holds it", name, pd, n,
+			pu, n);
 	} else {
 		LOG_INF("pad %s is healthy: output, input and pulls all behave",
 			name);
 	}
+
+	pad_reg_probe(name, sp);
 }
 
 static void gpio_pad_selftest(void)

@@ -1057,7 +1057,7 @@ static int fit_scale(const char *s, int max_scale, int min_scale)
  * If a draw paints correctly WITHOUT the partial step,
  * the trick can be dropped.
  */
-void epd_power_off(void)
+static void epd_power_off_budget(int busy_budget_ms)
 {
 	/* Runtime if, not #if: both paths stay compiled, so flipping a
 	 * knob can never hide a build error in the other one. */
@@ -1078,11 +1078,12 @@ void epd_power_off(void)
 
 	/* Never cut power mid-refresh: wait for BUSY to drop --
 	 * bounded, so a stuck BUSY cannot hang the app. If BUSY
-	 * is still high after 5 s the refresh is dead anyway;
+	 * is still high after the budget the refresh is dead anyway;
 	 * cut power and let the next power-on retry from clean.
 	 * (The old version waited here forever -- a stuck BUSY
 	 * hung the MQTT thread.) */
-	if (wait_panel_idle_quiet(5000, "any update still in flight") < 0) {
+	if (wait_panel_idle_quiet(busy_budget_ms,
+				  "any update still in flight") < 0) {
 		LOG_WRN("power off with BUSY still high -- cutting power anyway");
 	}
 	gpio_pin_configure_dt(&rst_gpio, GPIO_DISCONNECTED);
@@ -1118,6 +1119,45 @@ void epd_power_off(void)
 		level > 0 ? "STILL DRIVEN -- panel does not look powered off"
 			  : "low, as expected when nothing drives it");
 }
+
+void epd_power_off(void)
+{
+	/* After a draw: the update was just verified, so BUSY being low is a
+	 * fact we are entitled to wait for, and a refresh that is still
+	 * running deserves the long rope before we cut it off. */
+	epd_power_off_budget(5000);
+}
+
+/* Leave the HAT switched off from boot, not from the first draw.
+ *
+ * RST is the HAT's power switch, and the panel driver's own init drives it
+ * high -- so from that moment until the first draw called epd_power_off(),
+ * the board carried the HAT's whole quiescent current to serve a panel with
+ * nothing to show. On a device that idles at 36 uA with the radio connected,
+ * that is the largest single consumer between boots, and it was being paid
+ * for the privilege of booting.
+ *
+ * Nothing has to be waited for here: every draw powers the HAT up, pulses a
+ * reset and forces the profile (full_refresh(force_profile=true)), which is
+ * exactly the state a cold panel arrives in, and it is the state every draw
+ * has already been arriving in since power-off became the norm.
+ *
+ * APPLICATION/90, deliberately after CONFIG_DISPLAY_INIT_PRIORITY (85, also
+ * APPLICATION): the driver has done its reset and its OTP waveform load by
+ * then, and those registers die with the rail -- which is what the profile
+ * forcing above is for, not a loss to work around.
+ *
+ * The BUSY budget is 1 s, not the 5 s a draw gets. A high BUSY right now is
+ * a chip finishing its boot-from-OTP, which is over in tens of ms; a second
+ * is generous, and boot is no place to spend five waiting on a pin. */
+static int epd_boot_power_off(void)
+{
+	LOG_INF("boot: HAT stays off until the first draw needs it");
+	epd_power_off_budget(1000);
+	return 0;
+}
+
+SYS_INIT(epd_boot_power_off, APPLICATION, 90);
 
 /* Does BUSY answer to RST at all?
  *

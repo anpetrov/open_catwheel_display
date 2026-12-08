@@ -34,20 +34,50 @@ static const struct device *const epd_spi = DEVICE_DT_GET(DT_NODELABEL(spi22));
  * BUSY is the only signal that comes back from the panel, and
  * until 2026-11-27 nothing in the app ever checked it after
  * triggering a refresh -- a lost activation was completely
- * silent (all writes return 0, SPI is write-only). These two
- * helpers are the fix for that: every refresh is now verified.
+ * silent (all writes return 0, SPI is write-only). These helpers
+ * are the fix for that: every refresh is now verified.
  *
- * wait_busy_low: BUSY low, bounded, so a stuck BUSY can never
- * hang the app (the old epd_power_off waited forever).
+ * Verifying BUSY has two rules, and the app had only the first one
+ * until 2026-12-07, which is how it managed to report "draw ok"
+ * while the panel stayed blank:
  *
- * wait_refresh_done: after a master activation the panel MUST
- * drive BUSY high (it is refreshing) and then low (done).
- * - BUSY never goes high: the activation was ignored -- the
- *   panel was not listening (not reset, not powered, or the
- *   command was corrupted). Returns -ETIMEDOUT.
- * - BUSY stays high: the refresh is stuck (brownout mid-refresh
- *   is the usual suspect). Returns -EIO.
- * - BUSY high then low: the refresh really ran. Returns 0.
+ * 1. It must be low for a stretch, not in one sample. The panel
+ *    releases BUSY between the groups of a multi-phase waveform, so
+ *    a single low sample is not the end of an update. The log from
+ *    2026-12-07 caught this directly: BUSY was high again for 81 ms
+ *    AFTER the app had declared "refresh done" at 100 ms, and
+ *    epd_power_off() then cut VCC inside that gap.
+ * 2. A low sample immediately after an activation means nothing.
+ *    The panel needs a few milliseconds before it starts driving
+ *    BUSY, so "return when the first sample reads low" returned
+ *    instantly -- every wait passed, none of them waited. Waits
+ *    that follow an activation therefore require BUSY to go high
+ *    first (expect_activity).
+ *
+ * Rule 2 is what made the profile-forcing write in full_refresh()
+ * destructive: ssd16xx_write() issues a MASTER_ACTIVATION itself
+ * whenever blanking is off (drivers/display/ssd16xx.c, "if
+ * (!data->blanking_on) ssd16xx_update_display()"), so that write is
+ * a real partial update, not a write. The wait after it returned at
+ * once, and display_blanking_on() then ran a SW_RESET in the middle
+ * of it -- the controller reset while driving the panel.
+ *
+ * wait_panel_idle(): the panel is idle, bounded, so a stuck BUSY
+ * can never hang the app (the old epd_power_off waited forever).
+ *
+ * wait_refresh_done(): after a master activation the panel MUST
+ * drive BUSY high (it is refreshing) and then hold BUSY low (done).
+ * - BUSY never goes high: the activation was ignored -- the panel
+ *   was not listening (not reset, not powered, or the command was
+ *   corrupted). Returns -ETIMEDOUT.
+ * - BUSY stays high: the refresh is stuck (brownout mid-refresh is
+ *   the usual suspect). Returns -EIO.
+ * - BUSY goes low but re-asserts: more waveform phases, keep
+ *   waiting.
+ * - BUSY high then stably low, and the whole thing shorter than
+ *   FULL_UPDATE_MIN_MS: the pixel electrodes were never driven, so
+ *   it is reported as a failure, not as "refresh done". Returns 0
+ *   only for an update that could have painted the panel.
  *
  * Everything in here measures REAL elapsed time with
  * k_uptime_get(), and the log says so. It used to count loop
@@ -61,17 +91,43 @@ static const struct device *const epd_spi = DEVICE_DT_GET(DT_NODELABEL(spi22));
  * broken sleep shows up as "took 3 ms" instead of hiding.
  */
 
-/* One BUSY watch: polls the pin and keeps the statistics that tell
- * the three failure modes apart. A refresh that is merely slower
- * than the timeout, a refresh that never ends, and a floating pin
- * all looked identical ("BUSY still high") when all we reported was
- * the outcome. highs/samples is the noise tell: a genuinely busy
- * panel reads high in every sample, a floating line reads a ragged
- * mix. */
+/* How long BUSY must stay low before the panel counts as idle.
+ * This is the number that was missing on 2026-12-07: the SSD1680
+ * lets go of BUSY between the groups of a multi-phase waveform, and
+ * the log shows the update re-asserting BUSY for 81 ms AFTER the
+ * app had already reported "refresh done" at 100 ms. One low
+ * sample is not the end of an update -- and cutting VCC inside one
+ * of those gaps is exactly how a draw reports success and paints
+ * nothing on the panel. */
+#define BUSY_POLL_MS 10
+#define BUSY_STABLE_LOW_MS 150
+/* A full update on a GDEY0213B74 is measured in seconds. Anything
+ * under this never drove the pixel electrodes far enough to change
+ * the image, so reporting it as a finished refresh would be a lie
+ * and the draw is failed instead. */
+#define FULL_UPDATE_MIN_MS 1000
+#define BUSY_MAX_PHASES 8
+
+/* One BUSY watch: polls the pin and keeps what tells the failure
+ * modes apart. A refresh slower than the timeout, a refresh that
+ * never ends, a stray second update and a floating pin all looked
+ * identical ("BUSY still high") when all we reported was the
+ * outcome. highs/samples is the noise tell (a genuinely busy panel
+ * reads high in every sample); the phase list is the waveform
+ * tell (a real full update is one long phase, or several, spanning
+ * seconds). */
+struct busy_phase {
+	int64_t start;   /* ms since the watch started */
+	int64_t end;     /* ms, or -1 if still high */
+};
+
 struct busy_watch {
-	int64_t t0;     /* uptime when the watch started */
-	int highs;      /* samples that read high */
-	int samples;    /* samples taken */
+	int64_t t0;                       /* uptime when started */
+	int highs;                        /* samples that read high */
+	int samples;                      /* samples taken */
+	struct busy_phase ph[BUSY_MAX_PHASES];
+	int phases;
+	int last;                         /* last level sampled, -1 none */
 };
 
 static void busy_watch_start(struct busy_watch *bw)
@@ -79,34 +135,95 @@ static void busy_watch_start(struct busy_watch *bw)
 	bw->t0 = k_uptime_get();
 	bw->highs = 0;
 	bw->samples = 0;
+	bw->phases = 0;
+	bw->last = -1;
 }
 
-/* Poll until BUSY == want, bounded by the time since the watch
- * started. Returns the measured ms at which it happened (>= 0),
- * -1 on timeout, or a -errno if the GPIO read itself failed
- * (which the old code silently treated as "not busy"). */
-static int64_t busy_watch_until(struct busy_watch *bw, int want,
-				int timeout_ms)
+/* One sample, folded into the statistics and into the phase list.
+ * Returns the level, or a -errno if the GPIO read itself failed --
+ * which the code that predates this treated as "not busy". */
+static int busy_sample(struct busy_watch *bw)
 {
+	int level = gpio_pin_get_dt(&busy_gpio);
+
+	if (level < 0) {
+		return level;
+	}
+
+	int64_t now = k_uptime_get() - bw->t0;
+
+	bw->samples++;
+	if (level > 0) {
+		bw->highs++;
+	}
+	if (level != bw->last) {
+		if (level > 0) {
+			if (bw->phases < BUSY_MAX_PHASES) {
+				bw->ph[bw->phases].start = now;
+				bw->ph[bw->phases].end = -1;
+				bw->phases++;
+			}
+		} else if (bw->phases > 0 && bw->ph[bw->phases - 1].end < 0) {
+			bw->ph[bw->phases - 1].end = now;
+		}
+		bw->last = level;
+	}
+	return level;
+}
+
+/* Poll until BUSY has been == want for stable_ms in a row (0 makes
+ * it a plain "first sample that matches"), giving up timeout_ms
+ * after the CALL, not after the watch started -- so this can be
+ * chained for confirm windows. Returns the measured ms since the
+ * watch started (>= 0), -1 on timeout, or a -errno. */
+static int64_t busy_wait_level(struct busy_watch *bw, int want, int stable_ms,
+			       int timeout_ms)
+{
+	int64_t begin = k_uptime_get() - bw->t0;
+	int64_t deadline = begin + timeout_ms;
+	int64_t since = -1;
+
 	while (true) {
-		int level = gpio_pin_get_dt(&busy_gpio);
+		int level = busy_sample(bw);
 
 		if (level < 0) {
 			return level;
 		}
-		bw->samples++;
-		if (level > 0) {
-			bw->highs++;
-		}
-		if (level == want) {
-			return k_uptime_get() - bw->t0;
-		}
 		int64_t now = k_uptime_get() - bw->t0;
 
-		if (now >= timeout_ms) {
+		if (level == want) {
+			if (since < 0) {
+				since = now;
+			}
+			if (now - since >= stable_ms) {
+				return now;
+			}
+		} else {
+			since = -1;
+		}
+		if (now >= deadline) {
 			return -1;
 		}
-		k_msleep(10);
+		k_msleep(BUSY_POLL_MS);
+	}
+}
+
+static void busy_log_phases(const struct busy_watch *bw, const char *what)
+{
+	LOG_INF("BUSY %s: %d high phase%s, %d/%d samples high, %lld ms watched",
+		what, bw->phases, bw->phases == 1 ? "" : "s", bw->highs,
+		bw->samples, k_uptime_get() - bw->t0);
+	for (int i = 0; i < bw->phases; i++) {
+		if (bw->ph[i].end >= 0) {
+			LOG_INF("   phase %d: %lld..%lld ms", i,
+				bw->ph[i].start, bw->ph[i].end);
+		} else {
+			LOG_INF("   phase %d: high since %lld ms", i,
+				bw->ph[i].start);
+		}
+	}
+	if (bw->phases >= BUSY_MAX_PHASES) {
+		LOG_INF("   (phase list capped at %d)", BUSY_MAX_PHASES);
 	}
 }
 
@@ -118,36 +235,66 @@ static void busy_trace(const char *what, int window_ms)
 	struct busy_watch bw;
 
 	busy_watch_start(&bw);
-	int64_t fell = busy_watch_until(&bw, 0, window_ms);
-
-	LOG_INF("BUSY trace (%s): %s at %lld ms, %d/%d samples high over %d ms",
-		what, fell >= 0 ? "went low" : "still high",
-		fell >= 0 ? fell : (int64_t)window_ms, bw.highs, bw.samples,
-		window_ms);
+	(void)busy_wait_level(&bw, 0, BUSY_STABLE_LOW_MS, window_ms);
+	busy_log_phases(&bw, what);
 }
 
-static int wait_busy_low(int timeout_ms, const char *what)
+/* Wait until the panel is genuinely idle.
+ *
+ * expect_activity is the part the old code got wrong, and it is the
+ * reason a draw could report success and paint nothing: right after
+ * a master activation the panel takes a few milliseconds before it
+ * starts driving BUSY, so a wait that returned as soon as the FIRST
+ * sample read low returned immediately and verified nothing. Every
+ * wait in this file did that, so none of them ever saw the update
+ * that followed. With expect_activity the panel has to prove it is
+ * working (BUSY high) within start_grace_ms first; without it, a
+ * stable low from the very beginning is a legitimate answer ("no
+ * update is in flight, power may be cut"). */
+static int wait_panel_idle(struct busy_watch *bw, int start_grace_ms,
+			   int timeout_ms, bool expect_activity,
+			   const char *what)
+{
+	if (expect_activity) {
+		int64_t rise = busy_wait_level(bw, 1, BUSY_POLL_MS,
+					       start_grace_ms);
+
+		if (rise < 0) {
+			LOG_ERR("%s: BUSY never went high within %d ms -- the "
+				"activation was ignored (%d/%d samples high)",
+				what, start_grace_ms, bw->highs, bw->samples);
+			return rise == -1 ? -ETIMEDOUT : (int)rise;
+		}
+	}
+
+	int64_t at = busy_wait_level(bw, 0, BUSY_STABLE_LOW_MS, timeout_ms);
+
+	if (at < 0) {
+		LOG_ERR("%s: BUSY still high after %lld ms measured (asked for "
+			"%d ms), high in %d/%d samples", what,
+			k_uptime_get() - bw->t0, timeout_ms, bw->highs,
+			bw->samples);
+		busy_log_phases(bw, what);
+		return at == -1 ? -ETIMEDOUT : (int)at;
+	}
+	return 0;
+}
+
+/* For the "nothing should be running, make sure before cutting
+ * power" case: logs the phase history only when the panel was in
+ * fact still busy, which is the news worth printing. */
+static int wait_panel_idle_quiet(int timeout_ms, const char *what)
 {
 	struct busy_watch bw;
 
 	busy_watch_start(&bw);
-	int64_t at = busy_watch_until(&bw, 0, timeout_ms);
 
-	if (at == -1) {
-		LOG_ERR("BUSY still high after %lld ms measured waiting for %s "
-			"(asked for %d ms), high in %d/%d samples",
-			k_uptime_get() - bw.t0, what, timeout_ms,
-			bw.highs, bw.samples);
-		return -ETIMEDOUT;
-	}
-	if (at < 0) {
-		return (int)at;
-	}
+	int rc = wait_panel_idle(&bw, 0, timeout_ms, false, what);
+
 	if (bw.highs > 0) {
-		LOG_INF("BUSY low after %lld ms waiting for %s (%d/%d samples high)",
-			at, what, bw.highs, bw.samples);
+		busy_log_phases(&bw, what);
 	}
-	return 0;
+	return rc;
 }
 
 /* A GDEY0213B74 full update is a few seconds at room temperature,
@@ -156,44 +303,56 @@ static int wait_busy_low(int timeout_ms, const char *what)
  * refresh looked identical to a dead one. */
 #define BUSY_START_TIMEOUT_MS 2000
 #define BUSY_DONE_TIMEOUT_MS 60000
+/* How long BUSY must stay down after the first low before the
+ * update is believed over, and how many times it is allowed to
+ * re-assert before the wait gives up on it. */
+#define BUSY_CONFIRM_MS 1000
+#define BUSY_MAX_RESTARTS 4
 
-static int wait_refresh_done(int timeout_high_ms, int timeout_low_ms)
+/* Wait for a master activation to have really run: BUSY rises, then
+ * holds low for BUSY_STABLE_LOW_MS, then stays down through a
+ * confirmation window -- a re-raise there means the waveform had
+ * more phases and the update was NOT over, which is exactly what
+ * the 2026-12-07 log caught (BUSY high again for 81 ms after
+ * "refresh done"). Cutting power in one of those gaps leaves the
+ * panel showing yesterday's image with a happy log behind it. */
+static int wait_refresh_done(void)
 {
 	struct busy_watch bw;
 
 	busy_watch_start(&bw);
-	int64_t rise = busy_watch_until(&bw, 1, timeout_high_ms);
 
-	if (rise == -1) {
-		LOG_ERR("refresh never started: BUSY stayed low for %lld ms "
-			"measured after activation (asked for %d ms), %d/%d "
-			"samples high",
-			k_uptime_get() - bw.t0, timeout_high_ms,
-			bw.highs, bw.samples);
-		return -ETIMEDOUT;
-	}
-	if (rise < 0) {
-		return (int)rise;
+	int rc = wait_panel_idle(&bw, BUSY_START_TIMEOUT_MS,
+				 BUSY_DONE_TIMEOUT_MS, true, "full update");
+
+	for (int restart = 0; rc == 0 && restart < BUSY_MAX_RESTARTS;
+	     restart++) {
+		int64_t again = busy_wait_level(&bw, 1, BUSY_POLL_MS,
+						BUSY_CONFIRM_MS);
+
+		if (again < 0) {
+			break; /* stayed down: the update is over */
+		}
+		LOG_WRN("BUSY rose again at %lld ms -- the update had more "
+			"phases, still waiting", again);
+		rc = wait_panel_idle(&bw, 0, BUSY_DONE_TIMEOUT_MS, false,
+				     "rest of full update");
 	}
 
-	int64_t fall = busy_watch_until(&bw, 0, (int)(rise + timeout_low_ms));
-
-	if (fall == -1) {
-		LOG_ERR("refresh stuck: BUSY high %lld ms after activation "
-			"(asked for %d ms), rose at %lld ms, high in %d/%d "
-			"samples -- the update started and never finished",
-			k_uptime_get() - bw.t0, timeout_low_ms, rise,
-			bw.highs, bw.samples);
-		return -EIO;
-	}
-	if (fall < 0) {
-		return (int)fall;
-	}
 	int64_t total = k_uptime_get() - bw.t0;
 
-	LOG_INF("refresh done: BUSY high from %lld ms to %lld ms, %d/%d "
-		"samples, %lld ms measured all together", rise, fall,
-		bw.highs, bw.samples, total);
+	if (rc != 0) {
+		return rc;
+	}
+	if (total < FULL_UPDATE_MIN_MS) {
+		LOG_ERR("full update \"finished\" in %lld ms -- this panel "
+			"needs seconds, so the pixel electrodes were never "
+			"driven; not reporting success", total);
+		busy_log_phases(&bw, "short full update");
+		return -EIO;
+	}
+	busy_log_phases(&bw, "full update");
+	LOG_INF("full update ran %lld ms measured", total);
 	return 0;
 }
 
@@ -453,6 +612,7 @@ static int fit_scale(const char *s, int max_scale, int min_scale)
 /*
  * RST as a power switch -- the easy version, no PM hooks.
  *
+ *
  * "Not driving the pin when we are not drawing" is an app-level
  * job, not a Zephyr PM job: no CONFIG_PM, no pm_notifier, no
  * state locks, no callbacks running with interrupts locked.
@@ -528,7 +688,7 @@ void epd_power_off(void)
 	 * cut power and let the next power-on retry from clean.
 	 * (The old version waited here forever -- a stuck BUSY
 	 * hung the MQTT thread.) */
-	if (wait_busy_low(5000, "the previous refresh to finish") < 0) {
+	if (wait_panel_idle_quiet(5000, "any update still in flight") < 0) {
 		LOG_WRN("power off with BUSY still high -- cutting power anyway");
 	}
 	gpio_pin_configure_dt(&rst_gpio, GPIO_DISCONNECTED);
@@ -634,28 +794,24 @@ void epd_power_on(void)
 	struct busy_watch bw;
 
 	busy_watch_start(&bw);
-	int64_t rise = busy_watch_until(&bw, 1, 500);
-	int64_t fall = rise >= 0 ? busy_watch_until(&bw, 0,
-						    (int)(rise + 500)) : -1;
-	int64_t total = k_uptime_get() - bw.t0;
+	/* Two samples high to count as the pulse starting (a one-sample
+	 * blip is not a boot), and BUSY_STABLE_LOW_MS low to count as
+	 * it ending -- the same rule as everywhere else, so a gap
+	 * between phases is never mistaken for "booted". */
+	int64_t rise = busy_wait_level(&bw, 1, BUSY_POLL_MS, 500);
 
 	if (rise < 0) {
 		LOG_WRN("RST reconnected and reset pulsed, but BUSY never went "
-			"high in %lld ms measured (%d/%d samples high) -- panel "
-			"may not be powered, check HAT VCC and RST wire",
-			total, bw.highs, bw.samples);
-	} else if (fall >= 0) {
-		LOG_INF("RST reconnected (output inactive = high): HAT on, "
-			"reset pulsed, boot BUSY pulse high from %lld ms to "
-			"%lld ms (%d/%d samples, %lld ms measured)",
-			rise, fall, bw.highs, bw.samples, total);
+			"high (%d/%d samples high) -- panel may not be powered, "
+			"check HAT VCC and RST wire", bw.highs, bw.samples);
 	} else {
-		LOG_WRN("RST reconnected, boot BUSY pulse rose at %lld ms and "
-			"was STILL high at %lld ms (%d/%d samples) -- panel "
-			"stuck in boot", rise, total, bw.highs, bw.samples);
+		(void)busy_wait_level(&bw, 0, BUSY_STABLE_LOW_MS, 1000);
+		busy_log_phases(&bw, "boot pulse after reset");
 	}
 
-	LOG_INF("power-on took %lld ms measured", k_uptime_get() - t0);
+	LOG_INF("RST reconnected (output inactive = high), HAT on, reset "
+		"pulsed: power-on took %lld ms measured",
+		k_uptime_get() - t0);
 }
 
 /*
@@ -686,11 +842,25 @@ static int full_refresh(const struct device *disp, bool force_profile)
 	};
 
 	if (force_profile) {
-		/* Blanking is off here, so this is a partial write:
-		 * driver switches FULL -> PARTIAL and rewrites the
-		 * profile registers. It also paints the framebuffer
-		 * once, against power-on RAM junk -- the full refresh
-		 * below overwrites it completely. */
+		/* This line is not a write. ssd16xx_write() calls
+		 * ssd16xx_update_display() whenever blanking is off,
+		 * so it ends in a MASTER_ACTIVATION: the panel starts
+		 * a real partial update here. The line still earns
+		 * its keep for the profile trick -- the driver
+		 * switches FULL -> PARTIAL and rewrites the profile
+		 * registers the power cycle lost -- but the update it
+		 * triggers must finish before display_blanking_on()
+		 * below, because that one runs ssd16xx_set_profile(),
+		 * which starts with a SW_RESET: resetting the
+		 * controller while it is driving the panel is how you
+		 * lose an update. Until 2026-12-07 the wait here
+		 * returned on the first low sample, i.e. instantly,
+		 * so the reset landed mid-update every time.
+		 *
+		 * Failing this wait is not fatal: the registers get
+		 * rewritten either way, and refusing to draw because
+		 * a housekeeping update did not report itself would
+		 * be trading one blank panel for a guaranteed one. */
 		int64_t t0 = k_uptime_get();
 		int ret = display_write(disp, 0, 0, &desc, fb);
 
@@ -700,14 +870,21 @@ static int full_refresh(const struct device *disp, bool force_profile)
 		 * alone, more with the per-page commands). "All
 		 * writes returned 0" is only evidence if the clock
 		 * says they took the time they cost. */
-		LOG_INF("re-init partial write: %d (expect 0) in %lld ms",
-			ret, k_uptime_get() - t0);
+		LOG_INF("profile-forcing partial update triggered: %d "
+			"(expect 0) in %lld ms", ret, k_uptime_get() - t0);
 		if (ret < 0) {
 			return ret;
 		}
-		if (wait_busy_low(2000, "the profile-forcing partial write") < 0) {
-			LOG_ERR("BUSY stuck high after partial write");
-			return -EIO;
+
+		struct busy_watch bw;
+
+		busy_watch_start(&bw);
+		ret = wait_panel_idle(&bw, 500, 5000, true,
+				      "profile-forcing partial update");
+		busy_log_phases(&bw, "profile-forcing partial update");
+		if (ret < 0) {
+			LOG_WRN("proceeding regardless -- the profile reset "
+				"below happens either way");
 		}
 	}
 
@@ -722,7 +899,7 @@ static int full_refresh(const struct device *disp, bool force_profile)
 	}
 	display_blanking_off(disp);
 	LOG_INF("full refresh triggered, waiting for BUSY");
-	return wait_refresh_done(BUSY_START_TIMEOUT_MS, BUSY_DONE_TIMEOUT_MS);
+	return wait_refresh_done();
 }
 
 /*
@@ -762,6 +939,15 @@ static int draw_with_retry(const struct device *disp)
 
 		if (ret == 0) {
 			LOG_INF("draw ok on attempt %d", attempt);
+			/* Keep VCC on for a moment after the update
+			 * is verifiably over. BUSY going low is the
+			 * end of the drive phases, not necessarily
+			 * the end of the controller's own work, and
+			 * the driver never puts this panel into deep
+			 * sleep -- pulling VCC the instant BUSY
+			 * falls is what a panel that "reported ok
+			 * and painted nothing" looks like. */
+			nap(200, "panel to settle after the update");
 			epd_power_off();
 			return 0;
 		}

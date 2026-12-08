@@ -573,65 +573,204 @@ int draw_text_basic(const char *s)
 	return draw_with_retry(display);
 }
 
+/* The divider and the progress bar both span these columns, inclusive,
+ * so the panel has one content width rather than two that happen to
+ * agree today.
+ */
+#define CONTENT_X0 6
+#define CONTENT_X1 (EPD_WIDTH - 7)
+
 /*
- * Dashboard, stacked and centred. With both cats present:
+ * The progress bar, BAR_H rows thick, spanning x0..x1 inclusive at row
+ * y: a one pixel outline with the earned part of the inside painted
+ * solid. Four rows is the smallest thickness that reads as a bar rather
+ * than a stray line -- one for the outline, two to fill, one more for
+ * the outline -- and at five and up it starts competing with the digits
+ * it stands in for.
  *
- *   y  0.. 48   12345          steps,  scale 7  (the headline)
- *   y 51.. 78   5.322 kg       weight, scale 4    (descenders 79..80)
+ * @p shown out of @p target. Both are bounded by the parser, but the
+ * ratio is computed in 64 bits anyway: inner * target overflows 32 bits
+ * as soon as the target is a few million, and a bar that saturates
+ * silently is a bar that lies.
+ */
+#define BAR_H 4
+
+static void progress_bar(int x0, int x1, int y, long shown, long target)
+{
+	int inner = x1 - x0 - 1; /* columns the fill can occupy */
+	int64_t fill;
+
+	if (target <= 0) {
+		return; /* no goal to measure against, see dashboard.h */
+	}
+
+	if (shown <= 0) {
+		fill = 0;
+	} else if (shown >= target) {
+		fill = inner; /* the wheel has passed the goal */
+	} else {
+		/* Round to nearest, and never let a cat that has run
+		 * read as a bar that has not: one column minimum. */
+		fill = ((int64_t)inner * shown + target / 2) / target;
+		if (fill == 0) {
+			fill = 1;
+		}
+	}
+
+	fill_rect(x0, y, x1, y + BAR_H - 1, false);          /* clear */
+	fill_rect(x0, y, x1, y, true);                       /* top edge */
+	fill_rect(x0, y + BAR_H - 1, x1, y + BAR_H - 1, true); /* bottom */
+	fill_rect(x0, y, x0, y + BAR_H - 1, true);           /* left cap */
+	fill_rect(x1, y, x1, y + BAR_H - 1, true);           /* right cap */
+
+	if (fill > 0) {
+		fill_rect(x0 + 1, y + 1, x0 + (int)fill, y + BAR_H - 2, true);
+	}
+}
+
+/*
+ * Dashboard, stacked and centred. With both cats present and a reward
+ * target of 300 (so the headline reads "12/300" at scale 6):
+ *
+ *   y  0.. 41   12/300         steps / target, scale 6 (the headline)
+ *   y 44.. 47   [===       ]   progress toward the target, BAR_H rows
+ *   y 51.. 78   5.322 kg       weight, scale 4          (desc 79..82)
  *   y 84        ---------      divider
  *   y  87..100  Rosy   4.312 kg    3200   \ scale 2, weight and
  *   y104..117   Chucky 5.123 kg    4100   / steps in columns
  *   (descenders 101..102 and 118..119)
  *
+ * Without a target there is no bar, the headline goes back to scale 7
+ * (rows 0..48) and everything under the gap stays exactly where it is.
+ *
  * Steps is the largest because it is what the wheel measures and it
- * changes constantly; the weight sits directly under it as the other
- * half of the reading, and the cats share the bottom band in the small
- * font, right-aligned in two columns so the numbers line up. "kg"
- * labels the weights, so no captions are needed and every pixel of
- * height can go to the digits.
+ * changes constantly; the bar under it is the same number as a shape,
+ * so the state of the wheel reads from across the room without anyone
+ * having to parse digits. The weight sits under that as the other half
+ * of the reading, and the cats share the bottom band in the small font,
+ * right-aligned in two columns so the numbers line up. "kg" labels the
+ * weights, so no captions are needed and every pixel of height can go
+ * to the digits.
  *
- * Lines are spaced for the 7 body rows of the font, and the descender
- * row drops into the gap under each line -- every gap here is at least
- * two rows at that line's scale. The one line that could not spare
- * seven rows is the headline, which is a step count: digits and the
- * "--" placeholder have no descenders, so nothing reaches for rows
- * 49..55. Give that line letters and it will need more room.
+ * The rows are laid out from the bottom up -- cat rows, divider,
+ * weight, bar -- so the block that reads as furniture stays put and the
+ * headline gets whatever height is left over. Deriving the weight's row
+ * from the headline's scale instead made the whole stack creep up the
+ * panel every time the headline shrank a scale.
  *
- * Without the cats the two numbers take the whole panel, and the scales
- * are picked to fill it; the steps scale also shrinks if the number is
- * too wide for the panel.
+ * Lines are stepped for the 7 body rows of the font, and the descender
+ * row drops into the gap under each line. The one line that could not
+ * spare those rows is the headline, which is a step count and a slash:
+ * digits, "/" and the "--" placeholder have no descenders, so nothing
+ * reaches for the rows above the bar. Give that line letters and it
+ * will need more room.
+ *
+ * Without the cats the two numbers and the bar take the whole panel,
+ * and the scales are picked to fill it; the steps scale also shrinks if
+ * the number is too wide for the panel.
  */
 int draw_dashboard(const struct dashboard_data *d)
 {
 	const struct device *display = DEVICE_DT_GET(DT_CHOSEN(zephyr_display));
-	char steps_s[16], weight_s[24];
-	const char *steps_txt, *weight_txt;
+	const int cat_scale = 2;
+	char steps_s[24], target_s[24], ph_s[24], weight_s[24];
+	const char *steps_txt, *weight_txt, *steps_wide;
 	int steps_scale, weight_scale;
-	int y_steps, y_weight;
+	int y_steps, y_weight, y_bar, y_rule;
 	int cx = EPD_WIDTH / 2;
 
-	snprintf(steps_s, sizeof(steps_s), "%ld", (long)d->steps);
+	if (d->show_target) {
+		snprintf(steps_s, sizeof(steps_s), "%ld/%ld", (long)d->steps,
+			 (long)d->reward_val);
+		/* The widest this line can ever read: steps is not
+		 * expected past the target, so both halves at the
+		 * target is the longest reading of the day. */
+		snprintf(target_s, sizeof(target_s), "%ld/%ld",
+			 (long)d->reward_val, (long)d->reward_val);
+	} else {
+		snprintf(steps_s, sizeof(steps_s), "%ld", (long)d->steps);
+	}
+
 	dashboard_fmt_weight(weight_s, sizeof(weight_s), d->weight_g);
 
-	/* A field no payload has ever carried shows as a placeholder,
-	 * and the scale is picked for the string actually drawn. */
-	steps_txt = d->has_steps ? steps_s : "--";
+	/* A field no payload has ever carried shows as a placeholder.
+	 * A missing count keeps the denominator: "nothing so far, out
+	 * of 300" is worth saying, and it is what the panel reads on a
+	 * cold start before the wheel has turned. */
+	if (d->has_steps) {
+		steps_txt = steps_s;
+	} else if (d->show_target) {
+		snprintf(ph_s, sizeof(ph_s), "--/%ld", (long)d->reward_val);
+		steps_txt = ph_s;
+	} else {
+		steps_txt = "--";
+	}
 	weight_txt = d->has_weight ? weight_s : "-- kg";
 
+	/* Sized for that widest reading rather than the current one, so
+	 * the digits do not change size mid-day: 99/300 and 100/300
+	 * differ by a column, and a headline that resizes on every
+	 * payload never settles. The current reading is measured too,
+	 * for the case where it does arrive past the target. */
+	steps_wide = steps_txt;
+	if (d->show_target && strlen(target_s) > strlen(steps_txt)) {
+		steps_wide = target_s;
+	}
+
 	if (d->show_cats) {
-		steps_scale = fit_scale(steps_txt, 7, 3);
 		weight_scale = fit_scale(weight_txt, 4, 2);
 
+		/* Bottom up: the cat rows end on the panel's last row,
+		 * then the divider above them, the weight above that,
+		 * the bar above that. Below the divider sit two blank
+		 * rows, a row of glyphs, three blank rows, another row
+		 * of glyphs and its descender: 2 + 7c + 3 + 7c + c, or
+		 * 5 + 15c rows. */
+		y_rule = EPD_HEIGHT - 1 - (5 + 15 * cat_scale);
+		y_weight = y_rule - 5 - 7 * weight_scale;
+		y_bar = y_weight - 3 - BAR_H;
+
+		/* The headline gets what is left and no more than scale
+		 * 7 however much that is: two rows clear of whatever
+		 * sits under it, which is the bar when there is one and
+		 * the weight when there is not. Leaving the bar's four
+		 * rows reserved with no bar to draw cost the headline a
+		 * scale and left a hole in the middle of the panel. */
+		int room = (d->show_target ? y_bar : y_weight) - 2;
+		int head_max = room / 7;
+
+		if (head_max > 7) {
+			head_max = 7;
+		}
+		if (head_max < 3) {
+			head_max = 3;
+		}
+
+		steps_scale = fit_scale(steps_wide, head_max, 3);
 		y_steps = 0;
-		y_weight = 7 * steps_scale + 2;
 	} else {
-		/* No cats: the two numbers take the whole panel. */
-		steps_scale = fit_scale(steps_txt, 9, 4);
+		/* No cats: the two numbers, and the bar when there is
+		 * one, take the whole panel as one centred block. The
+		 * bar sits closer to the headline than to the weight,
+		 * because it is the headline's shape. */
+		int above = d->show_target ? 2 : 8;
+		int below = d->show_target ? BAR_H + 3 : 0;
+
+		/* Floor 3, not 4: the headline is two counts and a slash,
+		 * and parse_num() caps a count at nine digits, so the
+		 * widest it can be asked for is "999999999/999999999".
+		 * Past fifteen characters the line clips at the panel
+		 * edge -- text_clip bounds every glyph, so that is a
+		 * truncated number rather than corrupted memory, and a
+		 * wheel with a fifteen character target is not a thing
+		 * this panel is going to see. */
+		steps_scale = fit_scale(steps_wide, 9, 3);
 		weight_scale = fit_scale(weight_txt, 5, 3);
 
-		/* Centre the pair as one block. */
-		y_steps = (EPD_HEIGHT - (7 * steps_scale + 8 + 7 * weight_scale)) / 2;
-		y_weight = y_steps + 7 * steps_scale + 8;
+		y_steps = (EPD_HEIGHT - (7 * steps_scale + above + below +
+					 7 * weight_scale)) / 2;
+		y_bar = y_steps + 7 * steps_scale + above;
+		y_weight = y_bar + below;
 	}
 
 	memset(fb, 0xff, sizeof(fb)); /* all white */
@@ -639,13 +778,20 @@ int draw_dashboard(const struct dashboard_data *d)
 	text_centered(cx, y_steps, steps_txt, steps_scale);
 	text_centered(cx, y_weight, weight_txt, weight_scale);
 
-	/* The cat block is laid out here, and only here, so its
-	 * geometry can never be read without being computed. A row is
-	 * drawn only once that cat's numbers are both known, and the
-	 * rows stack from the top so one missing collar does not leave
-	 * a hole in the middle of the panel. */
+	if (d->show_target) {
+		/* The same span as the divider, so the panel has one
+		 * content width. No count yet means an empty track: the
+		 * goal is known, the run is not. */
+		progress_bar(6, EPD_WIDTH - 7, y_bar,
+			     d->has_steps ? d->steps : 0, d->reward_val);
+	}
+
+	/* The cat rows themselves. A row is drawn only once that cat's
+	 * numbers are both known, and the rows stack from the top so one
+	 * missing collar does not leave a hole in the middle of the
+	 * panel. Where the block sits is computed above, with the rest of
+	 * the vertical layout. */
 	if (d->show_cats) {
-		const int cat_scale = 2;
 		/* Columns: names flush left, weights right-aligned at
 		 * x=182, steps flush right. "Chucky" is the longest
 		 * name and its last pixel is x=71, the widest weight
@@ -656,7 +802,6 @@ int draw_dashboard(const struct dashboard_data *d)
 		const int label_x = 2;
 		const int weight_rx = 182;
 		const int steps_rx = EPD_WIDTH - 3;
-		int y_rule = y_weight + 7 * weight_scale + 5;
 		/* Rows are laid out on a 7-row stride with the glyph's
 		 * 8th (descender) row falling into the gap below it.
 		 * Three rows under the rule, not four, so the lower
@@ -668,7 +813,7 @@ int draw_dashboard(const struct dashboard_data *d)
 		char buf[24];
 		int i;
 
-		for (int x = 6; x < EPD_WIDTH - 6; x++) {
+		for (int x = CONTENT_X0; x <= CONTENT_X1; x++) {
 			set_px(x, y_rule, true);
 		}
 

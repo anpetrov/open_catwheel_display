@@ -55,22 +55,29 @@ static const struct device *const epd_spi = DEVICE_DT_GET(DT_NODELABEL(spi22));
  * pull is therefore a knob, and busy_pin_scan() decides it. */
 #define EPD_BUSY_PULL 0
 
-/* Diagnostic baseline, both of these together: never cut VCC between
- * draws (RST is still pulsed, so the controller still starts from a
- * known state), and let one refresh run on a fixed timer instead of
- * on BUSY.
+/* Bring-up diagnostics, all off since the panel was proven working on
+ * 2026-12-08 -- the fault was a desoldered MOSI pad on the module, so
+ * the panel had never received a byte, and every BUSY reading in this
+ * file's history was a symptom of that.
  *
- * The point is to get ONE paint by removing every variable that is
- * not the panel itself: no LDO ramp 150 ms before each activation, no
- * power pulled mid-waveform, no dependence on a signal we cannot yet
- * trust. Either the panel paints -- which proves the panel, the
- * wiring and the rail are fine and that every BUSY conclusion in this
- * session has been about a signal we could not read -- or it does
- * not, and then no amount of BUSY work will ever fix this and the
- * meter goes on HAT VCC instead. */
-#define EPD_KEEP_POWERED 1
-#define EPD_BLIND_REFRESH 1
+ * EPD_KEEP_POWERED left VCC on between draws and EPD_BLIND_REFRESH ran
+ * the update on a fixed timer, so that a paint did not depend on a
+ * signal we could not yet read. They cost a standing ~2 mA (the HAT's
+ * LDO and level shifter never switching off) plus 5 s of sleep per
+ * draw, and are now off: power goes back off after each draw and the
+ * refresh ends when BUSY says so.
+ *
+ * EPD_HW_PROBES gates the pad selftest, the raw register probe, the
+ * RST/BUSY causality test and the three-pull BUSY scans. Those are what
+ * proved the pin is being read honestly -- a working panel idles BUSY at
+ * a hard 0 and pulls one long high during a refresh -- and they cost a
+ * few hundred ms at first power-on plus 240 ms mid-update. Off, but kept
+ * rather than deleted: the next "the panel is silent" report needs them.
+ */
+#define EPD_KEEP_POWERED 0
+#define EPD_BLIND_REFRESH 0
 #define EPD_BLIND_WAIT_MS 5000
+#define EPD_HW_PROBES 0
 
 #if EPD_BUSY_PULL == 1
 #define EPD_BUSY_PULL_FLAGS GPIO_PULL_DOWN
@@ -1190,7 +1197,9 @@ void epd_power_on(void)
 
 	if (!pads_tested) {
 		pads_tested = true;
-		gpio_pad_selftest();
+		if (EPD_HW_PROBES) {
+			gpio_pad_selftest();
+		}
 	}
 
 	if (EPD_RELEASE_BUS) {
@@ -1228,7 +1237,9 @@ void epd_power_on(void)
 
 		LOG_INF("BUSY pin configured input|pull=%d: %d",
 			EPD_BUSY_PULL, cfg);
-		busy_pin_scan("first power-on, panel idle");
+		if (EPD_HW_PROBES) {
+			busy_pin_scan("first power-on, panel idle");
+		}
 		busy_configured = true;
 	}
 
@@ -1254,41 +1265,51 @@ void epd_power_on(void)
 	 * rather than 20 ms: the panel would then not reset at all
 	 * and every later command would be accepted by a controller
 	 * that is still booting. */
+	struct busy_watch bw;
+
+	/* Start watching BEFORE the edge. The chip drives BUSY high while
+	 * RESET is asserted, so a watch that starts after the release --
+	 * as this one did -- cannot see the pulse and reported "BUSY never
+	 * went high, panel may not be powered" on a panel that then
+	 * painted perfectly. A check that cries wolf every draw is worse
+	 * than no check, because it trains you to ignore the one that
+	 * matters. */
+	busy_watch_start(&bw);
 	gpio_pin_set_dt(&rst_gpio, 1);
 	nap(20, "RST asserted");
 	gpio_pin_set_dt(&rst_gpio, 0);
-	/* Panel boots from OTP. A powered panel drives BUSY high
-	 * briefly while booting -- if that never happens, the
-	 * panel is most likely not powered and writing is
-	 * pointless. This only logs; drawing goes ahead anyway. */
-	struct busy_watch bw;
-
-	busy_watch_start(&bw);
 	/* Two samples high to count as the pulse starting (a one-sample
 	 * blip is not a boot), and BUSY_STABLE_LOW_MS low to count as
 	 * it ending -- the same rule as everywhere else, so a gap
 	 * between phases is never mistaken for "booted". */
-	int64_t rise = busy_wait_level(&bw, 1, BUSY_POLL_MS, 500);
+	int64_t rise = busy_wait_level(&bw, 1, BUSY_POLL_MS, 200);
 
 	if (rise < 0) {
-		LOG_WRN("RST reconnected and reset pulsed, but BUSY never went "
-			"high (%d/%d samples high) -- panel may not be powered, "
-			"check HAT VCC and RST wire", bw.highs, bw.samples);
+		/* Not fatal, and not proof of anything either: the
+		 * authoritative check is wait_refresh_done() after the
+		 * activation below. This only says whether the chip was
+		 * awake enough to answer its reset. */
+		LOG_INF("reset pulsed, BUSY not seen during it (%d/%d samples "
+			"high) -- the refresh verification below is the one "
+			"that decides", bw.highs, bw.samples);
 	} else {
-		(void)busy_wait_level(&bw, 0, BUSY_STABLE_LOW_MS, 1000);
+		(void)busy_wait_level(&bw, 0, BUSY_STABLE_LOW_MS, 500);
 		busy_log_phases(&bw, "boot pulse after reset");
 	}
 
 	/* Once per boot: is the panel, the RESET wire and the BUSY wire even
-	 * connected to each other? Cheap enough to pay for before believing
-	 * anything else this file says about BUSY. */
+	 * connected to each other? ~550 ms, so it is a bring-up tool, not a
+	 * per-draw cost -- see EPD_HW_PROBES. */
 	static bool causality_tested;
 
 	if (!causality_tested) {
 		causality_tested = true;
-		rst_busy_causality();
-		/* Back to the idle-high state the driver expects. */
-		(void)gpio_pin_configure_dt(&rst_gpio, GPIO_OUTPUT_INACTIVE);
+		if (EPD_HW_PROBES) {
+			rst_busy_causality();
+			/* Back to the idle-high state the driver expects. */
+			(void)gpio_pin_configure_dt(&rst_gpio,
+						    GPIO_OUTPUT_INACTIVE);
+		}
 	}
 
 	LOG_INF("RST reconnected (output inactive = high), HAT on, reset "
@@ -1361,7 +1382,17 @@ static int full_refresh(const struct device *disp, bool force_profile)
 		struct busy_watch bw;
 
 		busy_watch_start(&bw);
-		ret = wait_panel_idle(&bw, 500, 5000, true,
+		/* expect_activity = false, and that is a measurement, not a
+		 * relaxation: on the board that paints correctly this update
+		 * never raised BUSY once, in either attempt (0/51 samples
+		 * high, twice). It exists to make the driver resend its
+		 * profile and OTP after a power cycle; it is not a waveform,
+		 * so demanding a BUSY pulse from it spent 500 ms of sleep per
+		 * draw to print a warning that was wrong every time. Wait
+		 * for BUSY to be idle, which is all this step can be asked
+		 * to be, and let wait_refresh_done() below be the one that
+		 * has to prove a refresh happened. */
+		ret = wait_panel_idle(&bw, 0, 5000, false,
 				      "profile-forcing partial update");
 		if (ret == 0) {
 			busy_log_phases(&bw, "profile-forcing partial update");
@@ -1403,7 +1434,9 @@ static int full_refresh(const struct device *disp, bool force_profile)
 		 * supposedly driving it. If the duty cycle follows the
 		 * pull, nothing is driving it and the refresh readings
 		 * were never the panel talking. */
-		busy_pin_scan("mid blind wait, panel supposedly updating");
+		if (EPD_HW_PROBES) {
+			busy_pin_scan("mid blind wait, panel supposedly updating");
+		}
 		nap(200, "panel to settle after the blind update");
 		LOG_INF("blind refresh: waited %d ms after activation without "
 			"consulting BUSY; BUSY high in %d/%d samples over "

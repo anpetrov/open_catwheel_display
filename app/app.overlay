@@ -58,3 +58,77 @@
     easydma-maxcnt-bits = <16>;
 };
 
+/*
+ * The console UART has to lose two pins, or the panel never hears a byte.
+ *
+ * This firmware builds nrf54l15dk/nrf54l15/cpuapp while running on a Minew
+ * ME54BS01 module, so the console arrives with the DK's own pin assignment:
+ *
+ *   boards/nordic/nrf54l15dk/nrf54l15dk_nrf54l_05_10_15-pinctrl.dtsi
+ *     uart20_default: TX P1.04, RX P1.05, UART_RTS P1.06, UART_CTS P1.07
+ *     uart20_sleep:   RX/RTS/CTS P1.05..P1.07 with low-power-enable
+ *
+ * P1.06 and P1.07 are this panel's MOSI and MISO. PIN_CNF is one register per
+ * pin, so whichever driver applies its pinctrl state last owns them, and the
+ * console applies its state repeatedly at runtime: uart_nrfx_uarte.c calls
+ * pinctrl_apply_state(PINCTRL_STATE_SLEEP) on PM suspend, and low_power.c
+ * suspends DT_CHOSEN(zephyr_console) as soon as OpenThread reaches CHILD --
+ * which the log shows happening at "Current role: child", before every draw.
+ * From that moment the pads behind MOSI and MISO are disconnected from SPIM22
+ * (sleep state) or driven by the UARTE's RTS (default state), the SPIM's
+ * EasyDMA keeps draining its FIFO into pads it no longer holds, every
+ * display_write() returns 0, and the panel sits unaddressed and idle.
+ *
+ * The module has no flow-control wires on those pins anyway, so the console
+ * keeps TX and RX and nothing else. uart-has-rtscts is not set on this
+ * instance, so no driver misses these two psels; they only ever hijacked pads.
+ */
+&pinctrl {
+    uart20_epd_default: uart20-epd-default {
+	group1 {
+	    psels = <NRF_PSEL(UART_TX, 1, 4)>;
+	};
+	group2 {
+	    psels = <NRF_PSEL(UART_RX, 1, 5)>;
+	    bias-pull-up;
+	};
+    };
+
+    uart20_epd_sleep: uart20-epd-sleep {
+	group1 {
+	    psels = <NRF_PSEL(UART_TX, 1, 4)>,
+		<NRF_PSEL(UART_RX, 1, 5)>;
+	    low-power-enable;
+	};
+	/* Same pin as group1: restate low-power-enable, applying this group
+	 * rewrites the pin's whole configuration. */
+	group2 {
+	    psels = <NRF_PSEL(UART_RX, 1, 5)>;
+	    low-power-enable;
+	    bias-pull-up;
+	};
+    };
+};
+
+&uart20 {
+    pinctrl-0 = <&uart20_epd_default>;
+    pinctrl-1 = <&uart20_epd_sleep>;
+};
+
+/*
+ * More DK hardware that does not exist on this module, and gets in the way
+ * anyway: the DK's button1 sits on P1.09, which is this panel's DC line, and
+ * its LEDs sit on P2.09/P1.10/P2.07/P1.14. Neither driver is enabled today,
+ * so this changes nothing at runtime -- it is here so that turning on a shell,
+ * a button or the LED driver cannot quietly take DC away mid-refresh.
+ */
+&button0 { status = "disabled"; };
+&button1 { status = "disabled"; };
+&button2 { status = "disabled"; };
+&button3 { status = "disabled"; };
+
+&led0 { status = "disabled"; };
+&led1 { status = "disabled"; };
+&led2 { status = "disabled"; };
+&led3 { status = "disabled"; };
+

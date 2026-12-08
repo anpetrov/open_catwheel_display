@@ -1112,6 +1112,72 @@ void epd_power_off(void)
 			  : "low, as expected when nothing drives it");
 }
 
+/* Does BUSY answer to RST at all?
+ *
+ * Every BUSY reading this file has produced has been read on its own, which
+ * is how a pin nobody drives ended up supporting conclusions about waveforms.
+ * Causality needs no such trust: an SSD1680 with RESET asserted drives BUSY
+ * high, and lets go a few milliseconds after RESET is released. So assert
+ * RESET, sample BUSY, release, sample again.
+ *
+ * Different windows: the panel is powered, sees RESET and its BUSY reaches us
+ * -- three wires proven at once, and BUSY becomes worth listening to again.
+ * Same windows: one of those three is not there, and no amount of BUSY timing
+ * work can ever conclude anything about the panel.
+ */
+static void rst_busy_causality(void)
+{
+	const int n = 30;
+	int asserted = 0, released = 0, edges = 0, prev = -1;
+	int64_t fall_at = -1;
+
+	pad_drive_phys(&rst_gpio, false);  /* RESET asserted, physical low */
+	for (int i = 0; i < n; i++) {
+		if (pad_read_phys(&busy_gpio) > 0) {
+			asserted++;
+		}
+		k_usleep(1000);
+	}
+
+	const int64_t t0 = k_uptime_get();
+
+	pad_drive_phys(&rst_gpio, true);   /* RESET released, physical high */
+	for (int i = 0; i < 250; i++) {
+		const int v = (pad_read_phys(&busy_gpio) > 0) ? 1 : 0;
+
+		if (v) {
+			released++;
+		}
+		if (prev >= 0 && v != prev) {
+			edges++;
+		}
+		if (prev == 1 && v == 0 && fall_at < 0) {
+			fall_at = k_uptime_get() - t0;
+		}
+		prev = v;
+		k_msleep(2);
+	}
+
+	LOG_INF("RST/BUSY causality: BUSY high %d/%d while RESET asserted, "
+		"%d/250 after release, %d edges, first fall %lld ms after "
+		"release", asserted, n, released, edges, fall_at);
+
+	if (asserted >= (3 * n) / 4 && fall_at >= 0) {
+		LOG_INF("  -> BUSY follows RESET: the panel is powered, sees "
+			"RESET and drives BUSY. These three wires are good.");
+	} else if (asserted == released) {
+		LOG_WRN("  -> BUSY did not react to RESET at all. Either RESET "
+			"never reaches the panel, or BUSY never reaches us, or "
+			"the panel has no power. No reading of this pin means "
+			"anything until one of those is fixed.");
+	} else {
+		LOG_WRN("  -> BUSY moved with RESET but not the way a chip in "
+			"reset does (high %d/%d asserted, first fall %lld ms): "
+			"the pin is responding to something, but not to a "
+			"controller coming out of reset", asserted, n, fall_at);
+	}
+}
+
 void epd_power_on(void)
 {
 	int64_t t0 = k_uptime_get();
@@ -1211,6 +1277,18 @@ void epd_power_on(void)
 	} else {
 		(void)busy_wait_level(&bw, 0, BUSY_STABLE_LOW_MS, 1000);
 		busy_log_phases(&bw, "boot pulse after reset");
+	}
+
+	/* Once per boot: is the panel, the RESET wire and the BUSY wire even
+	 * connected to each other? Cheap enough to pay for before believing
+	 * anything else this file says about BUSY. */
+	static bool causality_tested;
+
+	if (!causality_tested) {
+		causality_tested = true;
+		rst_busy_causality();
+		/* Back to the idle-high state the driver expects. */
+		(void)gpio_pin_configure_dt(&rst_gpio, GPIO_OUTPUT_INACTIVE);
 	}
 
 	LOG_INF("RST reconnected (output inactive = high), HAT on, reset "

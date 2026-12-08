@@ -23,6 +23,10 @@ static const struct gpio_dt_spec rst_gpio =
  * panel through its input ESD diodes. See epd_power_off(). */
 static const struct gpio_dt_spec dc_gpio =
 	GPIO_DT_SPEC_GET(DT_NODELABEL(dbi), dc_gpios);
+/* CS lives on the SPI bus node, not on the panel node; the SPI core
+ * owns it during transfers, and pad_selftest() borrows it once. */
+static const struct gpio_dt_spec cs_gpio =
+	GPIO_DT_SPEC_GET(DT_NODELABEL(spi22), cs_gpios);
 static const struct device *const epd_spi = DEVICE_DT_GET(DT_NODELABEL(spi22));
 
 /* Release the whole SPI bus when the HAT is "powered off", so the
@@ -283,7 +287,7 @@ static void busy_log_phases(const struct busy_watch *bw, const char *what)
  * unambiguous (right after power-off) it read low every time, which
  * is what a pull-down does to a pin nothing drives.
  *
- * Runs at ~2 ms per sample; three pulls is ~360 ms. */
+ * Runs at ~2 ms per sample; three pulls is ~250 ms. */
 static void busy_pin_scan(const char *when)
 {
 	static const struct {
@@ -299,7 +303,7 @@ static void busy_pin_scan(const char *when)
 		int rc = gpio_pin_configure_dt(&busy_gpio,
 					       GPIO_INPUT | pulls[i].flags);
 		int high = 0;
-		const int n = 60;
+		const int n = 40;
 
 		for (int s = 0; s < n; s++) {
 			int level = gpio_pin_get_dt(&busy_gpio);
@@ -323,6 +327,139 @@ static void busy_pin_scan(const char *when)
 
 	LOG_INF("BUSY back to input|pull=%d for the run: %d", EPD_BUSY_PULL,
 		rc);
+}
+
+/* Is there even a pad on the other end of these gpio_pin_get() calls?
+ *
+ * The scan above answered 42/60, 45/60 and 39/60 samples high for no
+ * pull, pull-down and pull-up. A ~13 k internal pull is not a
+ * suggestion to a floating pin, it decides the level: a pad nothing
+ * drives reads 0/60 with a pull-down and 60/60 with a pull-up. The
+ * pull changed nothing at all, which leaves two possibilities that
+ * look identical from the application and need opposite fixes:
+ *
+ * 1. Something external holds the pad, hard enough to beat 13 k. That
+ *    means the BUSY wire is not on the panel's BUSY -- a powered,
+ *    idle SSD1680 holds BUSY solidly low, which is what the very
+ *    first scan should have read.
+ * 2. The PIN_CNF writes never reach the pad. Then gpio_pin_get() is
+ *    reading something that is not the pin we configured, RST never
+ *    pulsed, CS never asserted and DC never switched -- and the panel
+ *    has heard nothing at all, while every call returns 0 because
+ *    MMIO writes always "succeed".
+ *
+ * Drives each pad this driver owns and reads it back through the
+ * input buffer. DIR=output plus INPUT_CONNECT makes nrf_gpio_pin_read
+ * report the pad rather than the OUT register, so a pad that does not
+ * follow gpio_pin_set() is a pad our writes never reached. Then the
+ * pulls, on a pin nobody else drives: they must decide the level.
+ *
+ * Runs once, before the first reset pulse. BUSY is never driven high:
+ * if the HAT is driving it, a low-vs-high fight for microseconds is
+ * tolerable, an unknown-vs-unknown fight is not worth it.
+ */
+static int pad_high_samples(const struct gpio_dt_spec *sp, int pull, int n)
+{
+	int rc = gpio_pin_configure_dt(sp, GPIO_INPUT | pull);
+
+	if (rc < 0) {
+		LOG_ERR("pad: cannot configure input (%d)", rc);
+		return rc;
+	}
+
+	int high = 0;
+
+	for (int i = 0; i < n; i++) {
+		int level = gpio_pin_get_dt(sp);
+
+		if (level < 0) {
+			LOG_ERR("pad: read failed (%d)", level);
+			return level;
+		}
+		if (level > 0) {
+			high++;
+		}
+		k_usleep(500);
+	}
+	return high;
+}
+
+static void pad_selftest_one(const char *name, const struct gpio_dt_spec *sp,
+			     bool drive_high)
+{
+	const int n = 40;
+
+	/* gpio_pin_configure_dt() ORs in the devicetree flags, so the
+	 * pin's ACTIVE_LOW/ACTIVE_HIGH polarity is kept: logical values
+	 * go in and logical values come back out. */
+	int rc = gpio_pin_configure_dt(sp, GPIO_OUTPUT | GPIO_INPUT);
+
+	if (rc < 0) {
+		LOG_ERR("pad %s: output loopback configure failed (%d)", name,
+			rc);
+		return;
+	}
+
+	gpio_pin_set_dt(sp, 0);
+	k_usleep(200);
+	int lo = gpio_pin_get_dt(sp);
+	int hi = lo;
+
+	if (drive_high) {
+		gpio_pin_set_dt(sp, 1);
+		k_usleep(200);
+		hi = gpio_pin_get_dt(sp);
+		gpio_pin_set_dt(sp, 0);
+		k_usleep(200);
+	}
+
+	int np = pad_high_samples(sp, 0, n);
+	int pd = pad_high_samples(sp, GPIO_PULL_DOWN, n);
+	int pu = pad_high_samples(sp, GPIO_PULL_UP, n);
+
+	LOG_INF("pad selftest %s: out0 read %d, out1 read %d; of %d samples high: nopull %d, pull-down %d, pull-up %d",
+		name, lo, hi, n, np, pd, pu);
+
+	if (lo != 0 || (drive_high && hi != 1)) {
+		LOG_WRN("pad %s did not follow its own output -- the GPIO port "
+			"is not doing what it is told, and EVERY reading from "
+			"these pins is suspect, including the ones that made "
+			"the panel look alive", name);
+	} else if (pd > n / 4 || pu < 3 * n / 4) {
+		LOG_WRN("pad %s ignores its internal pulls while nothing but "
+			"us drives it (%d/%d high with pull-down, %d/%d with "
+			"pull-up): something external holds it, or PIN_CNF "
+			"never reached the pad", name, pd, n, pu, n);
+	} else {
+		LOG_INF("pad %s is healthy: output, input and pulls all behave",
+			name);
+	}
+}
+
+static void gpio_pad_selftest(void)
+{
+	static const struct {
+		const char *name;
+		const struct gpio_dt_spec *sp;
+		bool drive_high;
+	} pads[] = {
+		{ "BUSY(P2.06)", &busy_gpio, false },
+		{ "CS(P2.10)", &cs_gpio, true },
+		{ "DC(P1.09)", &dc_gpio, true },
+		{ "RST(P1.12)", &rst_gpio, true },
+	};
+
+	for (size_t i = 0; i < ARRAY_SIZE(pads); i++) {
+		pad_selftest_one(pads[i].name, pads[i].sp,
+				 pads[i].drive_high);
+	}
+
+	/* Hand the pins back the way their owners expect them. */
+	(void)gpio_pin_configure_dt(&busy_gpio,
+				    GPIO_INPUT | EPD_BUSY_PULL_FLAGS);
+	(void)gpio_pin_configure_dt(&cs_gpio, GPIO_OUTPUT);
+	(void)gpio_pin_configure_dt(&dc_gpio, GPIO_OUTPUT);
+	(void)gpio_pin_configure_dt(&rst_gpio, GPIO_OUTPUT_INACTIVE);
 }
 
 /* Watch BUSY for a fixed window without acting on it -- used to
@@ -842,6 +979,17 @@ void epd_power_off(void)
 void epd_power_on(void)
 {
 	int64_t t0 = k_uptime_get();
+
+	/* Once, before anything is driven: are these pads even alive?
+	 * Every fact this file has ever reported about the panel came
+	 * through four GPIO pins, and none of them has been checked
+	 * against the pins' own behaviour. */
+	static bool pads_tested;
+
+	if (!pads_tested) {
+		pads_tested = true;
+		gpio_pad_selftest();
+	}
 
 	if (EPD_RELEASE_BUS) {
 		/* Undo epd_power_off() before anything touches the bus.

@@ -4,6 +4,7 @@
 #include <zephyr/drivers/display.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/pm/device.h>
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -16,6 +17,19 @@ static const struct gpio_dt_spec busy_gpio =
 	GPIO_DT_SPEC_GET(DT_NODELABEL(epd), busy_gpios);
 static const struct gpio_dt_spec rst_gpio =
 	GPIO_DT_SPEC_GET(DT_NODELABEL(dbi), reset_gpios);
+/* DC and the SPIM are the panel's remaining inputs once RST is gone:
+ * releasing RST switches the HAT's LDO off, but the MCU keeps driving
+ * DC/SCK/MOSI/CS into the level shifter, which can back-power the
+ * panel through its input ESD diodes. See epd_power_off(). */
+static const struct gpio_dt_spec dc_gpio =
+	GPIO_DT_SPEC_GET(DT_NODELABEL(dbi), dc_gpios);
+static const struct device *const epd_spi = DEVICE_DT_GET(DT_NODELABEL(spi22));
+
+/* Release the whole SPI bus when the HAT is "powered off", so the
+ * only thing that can hold the panel alive is gone. Set to 0 to
+ * compare against the old behaviour. */
+#define EPD_RELEASE_BUS 1
+
 /*
  * BUSY is the only signal that comes back from the panel, and
  * until 2026-11-27 nothing in the app ever checked it after
@@ -34,37 +48,173 @@ static const struct gpio_dt_spec rst_gpio =
  * - BUSY stays high: the refresh is stuck (brownout mid-refresh
  *   is the usual suspect). Returns -EIO.
  * - BUSY high then low: the refresh really ran. Returns 0.
+ *
+ * Everything in here measures REAL elapsed time with
+ * k_uptime_get(), and the log says so. It used to count loop
+ * iterations (waited += 10 next to k_msleep(10)) and then print
+ * the timeout it had been handed -- "BUSY still high after
+ * 10000 ms" was true only if every k_msleep(10) really slept
+ * 10 ms, and nothing in the log could tell a real 10 s wait from
+ * a 10 ms one. That mattered on 2026-12-07, when three refreshes
+ * in a row reported a 10 s wait inside the same wall-clock
+ * second. Duration in every message below is now measured, so a
+ * broken sleep shows up as "took 3 ms" instead of hiding.
  */
-static int wait_busy_low(int timeout_ms)
-{
-	int waited = 0;
 
-	while (gpio_pin_get_dt(&busy_gpio) > 0 && waited < timeout_ms) {
-		k_msleep(10);
-		waited += 10;
-	}
-	return gpio_pin_get_dt(&busy_gpio) > 0 ? -ETIMEDOUT : 0;
+/* One BUSY watch: polls the pin and keeps the statistics that tell
+ * the three failure modes apart. A refresh that is merely slower
+ * than the timeout, a refresh that never ends, and a floating pin
+ * all looked identical ("BUSY still high") when all we reported was
+ * the outcome. highs/samples is the noise tell: a genuinely busy
+ * panel reads high in every sample, a floating line reads a ragged
+ * mix. */
+struct busy_watch {
+	int64_t t0;     /* uptime when the watch started */
+	int highs;      /* samples that read high */
+	int samples;    /* samples taken */
+};
+
+static void busy_watch_start(struct busy_watch *bw)
+{
+	bw->t0 = k_uptime_get();
+	bw->highs = 0;
+	bw->samples = 0;
 }
+
+/* Poll until BUSY == want, bounded by the time since the watch
+ * started. Returns the measured ms at which it happened (>= 0),
+ * -1 on timeout, or a -errno if the GPIO read itself failed
+ * (which the old code silently treated as "not busy"). */
+static int64_t busy_watch_until(struct busy_watch *bw, int want,
+				int timeout_ms)
+{
+	while (true) {
+		int level = gpio_pin_get_dt(&busy_gpio);
+
+		if (level < 0) {
+			return level;
+		}
+		bw->samples++;
+		if (level > 0) {
+			bw->highs++;
+		}
+		if (level == want) {
+			return k_uptime_get() - bw->t0;
+		}
+		int64_t now = k_uptime_get() - bw->t0;
+
+		if (now >= timeout_ms) {
+			return -1;
+		}
+		k_msleep(10);
+	}
+}
+
+/* Watch BUSY for a fixed window without acting on it -- used to
+ * answer "does it EVER go low, if we just wait and do not cut the
+ * power under it". */
+static void busy_trace(const char *what, int window_ms)
+{
+	struct busy_watch bw;
+
+	busy_watch_start(&bw);
+	int64_t fell = busy_watch_until(&bw, 0, window_ms);
+
+	LOG_INF("BUSY trace (%s): %s at %lld ms, %d/%d samples high over %d ms",
+		what, fell >= 0 ? "went low" : "still high",
+		fell >= 0 ? fell : (int64_t)window_ms, bw.highs, bw.samples,
+		window_ms);
+}
+
+static int wait_busy_low(int timeout_ms, const char *what)
+{
+	struct busy_watch bw;
+
+	busy_watch_start(&bw);
+	int64_t at = busy_watch_until(&bw, 0, timeout_ms);
+
+	if (at == -1) {
+		LOG_ERR("BUSY still high after %lld ms measured waiting for %s "
+			"(asked for %d ms), high in %d/%d samples",
+			k_uptime_get() - bw.t0, what, timeout_ms,
+			bw.highs, bw.samples);
+		return -ETIMEDOUT;
+	}
+	if (at < 0) {
+		return (int)at;
+	}
+	if (bw.highs > 0) {
+		LOG_INF("BUSY low after %lld ms waiting for %s (%d/%d samples high)",
+			at, what, bw.highs, bw.samples);
+	}
+	return 0;
+}
+
+/* A GDEY0213B74 full update is a few seconds at room temperature,
+ * but the OTP waveform is temperature compensated -- cold panel,
+ * longer groups. 10 s was tight enough that a slow-but-healthy
+ * refresh looked identical to a dead one. */
+#define BUSY_START_TIMEOUT_MS 2000
+#define BUSY_DONE_TIMEOUT_MS 60000
 
 static int wait_refresh_done(int timeout_high_ms, int timeout_low_ms)
 {
-	int waited = 0;
+	struct busy_watch bw;
 
-	while (gpio_pin_get_dt(&busy_gpio) <= 0 && waited < timeout_high_ms) {
-		k_msleep(10);
-		waited += 10;
-	}
-	if (gpio_pin_get_dt(&busy_gpio) <= 0) {
-		LOG_ERR("refresh never started: BUSY stayed low after activation");
+	busy_watch_start(&bw);
+	int64_t rise = busy_watch_until(&bw, 1, timeout_high_ms);
+
+	if (rise == -1) {
+		LOG_ERR("refresh never started: BUSY stayed low for %lld ms "
+			"measured after activation (asked for %d ms), %d/%d "
+			"samples high",
+			k_uptime_get() - bw.t0, timeout_high_ms,
+			bw.highs, bw.samples);
 		return -ETIMEDOUT;
 	}
-	if (wait_busy_low(timeout_low_ms) < 0) {
-		LOG_ERR("refresh stuck: BUSY still high after %d ms",
-			timeout_low_ms);
+	if (rise < 0) {
+		return (int)rise;
+	}
+
+	int64_t fall = busy_watch_until(&bw, 0, (int)(rise + timeout_low_ms));
+
+	if (fall == -1) {
+		LOG_ERR("refresh stuck: BUSY high %lld ms after activation "
+			"(asked for %d ms), rose at %lld ms, high in %d/%d "
+			"samples -- the update started and never finished",
+			k_uptime_get() - bw.t0, timeout_low_ms, rise,
+			bw.highs, bw.samples);
 		return -EIO;
 	}
-	LOG_INF("refresh done");
+	if (fall < 0) {
+		return (int)fall;
+	}
+	int64_t total = k_uptime_get() - bw.t0;
+
+	LOG_INF("refresh done: BUSY high from %lld ms to %lld ms, %d/%d "
+		"samples, %lld ms measured all together", rise, fall,
+		bw.highs, bw.samples, total);
 	return 0;
+}
+
+/* Sleep, and complain when the sleep did not last what it was told
+ * to. Every timeout in this file is built out of these, so a
+ * k_msleep() that returns early makes every wait a lie -- the
+ * panel then gets milliseconds of the seconds its datasheet asks
+ * for, and a reset pulse can be microseconds wide instead of
+ * 20 ms. Silent when the kernel is behaving. */
+static void nap(int ms, const char *why)
+{
+	int64_t t0 = k_uptime_get();
+
+	k_msleep(ms);
+
+	int64_t took = k_uptime_get() - t0;
+
+	if (took < ms / 2 || took > 2 * (int64_t)ms + 5) {
+		LOG_WRN("sleep of %d ms (%s) actually took %lld ms -- kernel "
+			"tick is not what the waits assume", ms, why, took);
+	}
 }
 
 #define EPD_WIDTH DT_PROP(DT_NODELABEL(epd), width)
@@ -378,50 +528,134 @@ void epd_power_off(void)
 	 * cut power and let the next power-on retry from clean.
 	 * (The old version waited here forever -- a stuck BUSY
 	 * hung the MQTT thread.) */
-	if (wait_busy_low(5000) < 0) {
-		LOG_WRN("power off with BUSY still high after 5 s -- "
-			"cutting power anyway");
+	if (wait_busy_low(5000, "the previous refresh to finish") < 0) {
+		LOG_WRN("power off with BUSY still high -- cutting power anyway");
 	}
 	gpio_pin_configure_dt(&rst_gpio, GPIO_DISCONNECTED);
-	LOG_INF("RST disconnected: HAT powered off, pin not driven");
+
+#if EPD_RELEASE_BUS
+	/* "RST disconnected" is NOT "panel powered off" on its own.
+	 * Only RST gates the HAT's LDO; CS, DC, SCK and MOSI stay
+	 * driven by the MCU and feed the level shifter, which can
+	 * back-power the controller through its input ESD diodes --
+	 * enough to leave it half alive with registers in a state
+	 * nobody configured, which is a good recipe for an
+	 * activation that starts and never finishes. Tri-state the
+	 * lot: the SPIM's sleep pinctrl state (low-power-enable)
+	 * disconnects SCK/MOSI/MISO/CS, DC becomes an input too. */
+	int bus = pm_device_action_run(epd_spi, PM_DEVICE_ACTION_SUSPEND);
+	int dc = gpio_pin_configure_dt(&dc_gpio, GPIO_DISCONNECTED);
+
+	LOG_INF("bus released on power-off: spim suspend %d, dc disconnect %d",
+		bus, dc);
+#endif
+
+	/* With RST released and the bus released, a real power-down
+	 * leaves BUSY undriven, and the pull-down below holds it
+	 * low. A high reading here means the panel is still
+	 * powering something -- the single most useful number for
+	 * telling "the HAT never came off" apart from "the refresh
+	 * died". */
+	nap(50, "rails to fall");
+	int level = gpio_pin_get_dt(&busy_gpio);
+
+	LOG_INF("RST disconnected: HAT powered off, pin not driven; BUSY now "
+		"reads %d (%s)", level,
+		level > 0 ? "STILL DRIVEN -- panel does not look powered off"
+			  : "low, as expected when nothing drives it");
 }
 
 void epd_power_on(void)
 {
+	int64_t t0 = k_uptime_get();
+
+#if EPD_RELEASE_BUS
+	/* Undo epd_power_off() before anything touches the bus. The
+	 * DC pin is configured by the mipi_dbi-spi driver at boot
+	 * (GPIO_OUTPUT); restore exactly that so its own
+	 * gpio_pin_set_dt() calls keep working. */
+	int bus = pm_device_action_run(epd_spi, PM_DEVICE_ACTION_RESUME);
+	int dc = gpio_pin_configure_dt(&dc_gpio, GPIO_OUTPUT);
+
+	if (bus < 0 || dc < 0) {
+		LOG_WRN("bus restore on power-on failed: spim resume %d, dc %d",
+			bus, dc);
+	}
+#endif
+
+	/* The driver configures BUSY as a bare input at init, with no
+	 * pull (gpio_nrfx get_pull() -> NOPULL), and the SSD1680
+	 * tri-states BUSY whenever it is not refreshing -- and always,
+	 * while unpowered. A floating input then reads whatever the
+	 * neighbouring SCK/MOSI traces couple into it, so "BUSY high"
+	 * can mean "busy" or mean "noise". A pull-down gives the
+	 * undriven case a defined level: high now means the panel is
+	 * actively driving it. (Pull-down, not pull-up: BUSY is
+	 * active high.) */
+	static bool busy_configured;
+
+	if (!busy_configured) {
+		int cfg = gpio_pin_configure_dt(&busy_gpio,
+						GPIO_INPUT | GPIO_PULL_DOWN);
+
+		LOG_INF("BUSY pin configured input|pull-down: %d", cfg);
+		busy_configured = true;
+	}
+
+	/* Before touching RST: if BUSY is high here, the panel never
+	 * came down in epd_power_off(). */
+	LOG_INF("power-on: BUSY before reset reads %d",
+		gpio_pin_get_dt(&busy_gpio));
+
 	gpio_pin_configure_dt(&rst_gpio, GPIO_OUTPUT_INACTIVE);
 	/* HAT LDO + level shifter up, panel VCC ramping. Wait
 	 * until VCC is actually at 3.3 V before any reset edge:
 	 * the regulator + output caps need tens of ms. */
-	k_msleep(100);
+	nap(100, "HAT LDO and level shifter to come up");
 	/* Hardware reset pulse -- same as the driver does once at
 	 * boot (mipi_dbi_reset: RST low, wait, release). The panel
 	 * needs this edge AFTER VCC is stable; on wake it never
 	 * got one. gpio_pin_set_dt uses LOGICAL values: RST is
 	 * active-low, so 1 = assert reset (physical low),
-	 * 0 = release it (physical high). */
+	 * 0 = release it (physical high).
+	 *
+	 * The width of this pulse is measured by nap() because a
+	 * k_msleep() that returns early would make it microseconds
+	 * rather than 20 ms: the panel would then not reset at all
+	 * and every later command would be accepted by a controller
+	 * that is still booting. */
 	gpio_pin_set_dt(&rst_gpio, 1);
-	k_msleep(20);
+	nap(20, "RST asserted");
 	gpio_pin_set_dt(&rst_gpio, 0);
 	/* Panel boots from OTP. A powered panel drives BUSY high
 	 * briefly while booting -- if that never happens, the
 	 * panel is most likely not powered and writing is
 	 * pointless. This only logs; drawing goes ahead anyway. */
-	int high = 0;
-	for (int i = 0; i < 50; i++) {
-		if (gpio_pin_get_dt(&busy_gpio) > 0) {
-			high++;
-		}
-		k_msleep(10);
-	}
-	if (high > 0) {
+	struct busy_watch bw;
+
+	busy_watch_start(&bw);
+	int64_t rise = busy_watch_until(&bw, 1, 500);
+	int64_t fall = rise >= 0 ? busy_watch_until(&bw, 0,
+						    (int)(rise + 500)) : -1;
+	int64_t total = k_uptime_get() - bw.t0;
+
+	if (rise < 0) {
+		LOG_WRN("RST reconnected and reset pulsed, but BUSY never went "
+			"high in %lld ms measured (%d/%d samples high) -- panel "
+			"may not be powered, check HAT VCC and RST wire",
+			total, bw.highs, bw.samples);
+	} else if (fall >= 0) {
 		LOG_INF("RST reconnected (output inactive = high): HAT on, "
-			"reset pulsed, BUSY pulsed %d x 10ms while booting",
-			high);
+			"reset pulsed, boot BUSY pulse high from %lld ms to "
+			"%lld ms (%d/%d samples, %lld ms measured)",
+			rise, fall, bw.highs, bw.samples, total);
 	} else {
-		LOG_WRN("RST reconnected and reset pulsed, but BUSY never "
-			"pulsed after reset -- panel may not be powered, "
-			"check HAT VCC and RST wire");
+		LOG_WRN("RST reconnected, boot BUSY pulse rose at %lld ms and "
+			"was STILL high at %lld ms (%d/%d samples) -- panel "
+			"stuck in boot", rise, total, bw.highs, bw.samples);
 	}
+
+	LOG_INF("power-on took %lld ms measured", k_uptime_get() - t0);
 }
 
 /*
@@ -457,26 +691,38 @@ static int full_refresh(const struct device *disp, bool force_profile)
 		 * profile registers. It also paints the framebuffer
 		 * once, against power-on RAM junk -- the full refresh
 		 * below overwrites it completely. */
+		int64_t t0 = k_uptime_get();
 		int ret = display_write(disp, 0, 0, &desc, fb);
-		LOG_INF("re-init partial write: %d (expect 0)", ret);
+
+		/* Timing this is not paranoia: a write that returns 0
+		 * in no time at all did not move 3840 bytes over a
+		 * 1 MHz SPI (~31 ms of wire time for the payload
+		 * alone, more with the per-page commands). "All
+		 * writes returned 0" is only evidence if the clock
+		 * says they took the time they cost. */
+		LOG_INF("re-init partial write: %d (expect 0) in %lld ms",
+			ret, k_uptime_get() - t0);
 		if (ret < 0) {
 			return ret;
 		}
-		if (wait_busy_low(2000) < 0) {
+		if (wait_busy_low(2000, "the profile-forcing partial write") < 0) {
 			LOG_ERR("BUSY stuck high after partial write");
 			return -EIO;
 		}
 	}
 
 	display_blanking_on(disp);
+	int64_t t0 = k_uptime_get();
 	int ret = display_write(disp, 0, 0, &desc, fb);
-	LOG_INF("display_write: %d (expect 0)", ret);
+
+	LOG_INF("display_write: %d (expect 0) in %lld ms", ret,
+		k_uptime_get() - t0);
 	if (ret < 0) {
 		return ret;
 	}
 	display_blanking_off(disp);
 	LOG_INF("full refresh triggered, waiting for BUSY");
-	return wait_refresh_done(500, 10000);
+	return wait_refresh_done(BUSY_START_TIMEOUT_MS, BUSY_DONE_TIMEOUT_MS);
 }
 
 /*
@@ -507,21 +753,34 @@ static int draw_with_retry(const struct device *disp)
 
 	if (first_draw) {
 		first_draw = false;
-		k_msleep(500);
+		nap(500, "first draw, rail to settle");
 	}
 
 	for (int attempt = 1; attempt <= 3; attempt++) {
 		epd_power_on();
 		int ret = full_refresh(disp, true);
+
 		if (ret == 0) {
 			LOG_INF("draw ok on attempt %d", attempt);
 			epd_power_off();
 			return 0;
 		}
+		/* A stalled refresh (BUSY high, -EIO) is the one case
+		 * worth watching instead of repowering immediately:
+		 * cutting power cannot tell "the update needs longer
+		 * than we allowed" from "the update is dead", and the
+		 * two need opposite fixes. On the first stall only,
+		 * leave everything as it is and keep watching the pin
+		 * -- if BUSY falls during this window, the panel was
+		 * healthy and the old 10 s timeout was the whole
+		 * bug. */
+		if (ret == -EIO && attempt == 1) {
+			busy_trace("stalled refresh, power left on", 30000);
+		}
 		LOG_WRN("draw attempt %d failed (%d), repowering and retrying",
 			attempt, ret);
 		epd_power_off();
-		k_msleep(500);
+		nap(500, "spacing between attempts");
 	}
 	LOG_ERR("draw failed after 3 attempts");
 	return -EIO;

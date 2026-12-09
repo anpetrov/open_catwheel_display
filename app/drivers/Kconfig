@@ -1,0 +1,4 @@
+# Copyright (c) 2026 Open Catwheel Display
+# SPDX-License-Identifier: Apache-2.0
+
+rsource "display/Kconfig"

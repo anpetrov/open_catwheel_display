@@ -1,0 +1,142 @@
+# Forked SSD1680-class e-paper controller, catwheel display.
+#
+# Copyright (c) 2026 Open Catwheel Display
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  SSD1680-class (IL3895) e-paper controller as this project drives it, a
+  fork of zephyr/drivers/display/ssd16xx.c with the refresh sequencing
+  pulled apart into explicit steps.
+
+  The upstream driver hides three things this device needs to control:
+  which RAM plane gets which image, what the DISPLAY_UPDATE_CONTROL_2 mode
+  bits are for a partial update, and when the controller is activated.
+  Here they are explicit, so that a write is only a write and a refresh is
+  only a refresh, and so that a partial update can put the previous frame
+  in the RED plane (0x26) and the new one in the Black/White plane (0x24)
+  -- the two-plane comparison the short waveform diffs.
+
+  Geometry follows the upstream convention, which is the opposite of the
+  vendor demos' naming: "width" is the gate/source count written to
+  DRIVER_OUTPUT_CONTROL and used for the gate axis of the RAM window, and
+  "height" is the axis that is packed 8 pixels per byte. What matters is
+  that they agree with the framebuffer layout, and the framebuffer layout
+  is what has been verified on the glass: 250 x 122 for the Waveshare
+  2.13inch e-Paper HAT, painted through EPD_WIDTH/EPD_HEIGHT.
+
+  The refresh profiles are child nodes named "full" and "partial". A
+  profile may be empty, which means "use the waveforms in the controller's
+  OTP"; that is the default and the configuration verified on this panel.
+  The "partial" node's presence is what enables partial refresh at all.
+
+include:
+  - name: mipi-dbi-spi-device.yaml
+  - name: display-controller.yaml
+
+compatible: "catwheel,il3895"
+
+properties:
+  busy-gpios:
+    type: phandle-array
+    required: true
+    description: |
+      BUSY output, active high. The driver only ever reads it, and only to
+      refuse to talk to a controller that is still driving waveforms: the
+      refresh itself is verified by the application, which owns the pin's
+      configuration and its diagnostics.
+
+  tssv:
+    type: int
+    description: |
+      Temperature Sensor Selection Value (TSENSOR_SELECTION, 0x18). 0x80
+      selects the controller's internal sensor. With tssv set, the waveforms
+      and the temperature are loaded from OTP at activation; without it the
+      driver writes a fixed 25 degrees Celsius and loads the waveforms
+      explicitly, as upstream does.
+
+  softstart:
+    type: uint8-array
+    description: Booster soft start values (BOOSTER_SOFT_START, 0x0C).
+
+  cmd-timeout-ms:
+    type: int
+    default: 1000
+    description: |
+      How long a command waits for BUSY to go low before failing with
+      -ETIMEDOUT. Upstream's equivalent is an unbounded "while (busy)
+      k_msleep(10)" in front of every command, which turns a controller that
+      never finishes an update into a thread that never returns. There is no
+      value in a command that is issued to a busy controller anyway, so this
+      is a bound, not a behaviour change.
+
+  deep-sleep-after-draw:
+    type: boolean
+    description: |
+      Issue DEEP_SLEEP_MODE (0x10) at the end of a successful draw, before
+      the application takes the rail away. Off by default: cutting VCC is
+      what the 40 uA idle figure was measured with, and this panel's deep
+      sleep current has not been measured. Enable it only as part of a
+      bench comparison, and read the meter, not the log.
+
+child-binding:
+  description: |
+    Refresh profile: the waveforms and analog settings used for one kind of
+    update. Child nodes are named "full" and "partial".
+
+  properties:
+    lut:
+      type: uint8-array
+      description: |
+        Waveform table written to UPDATE_LUT (0x32). Absent or empty means
+        "load the waveforms from OTP" -- which is what this panel uses.
+        A custom LUT for an SSD1680-class controller is 105 bytes.
+
+    gdv:
+      type: uint8-array
+      description: Gate driving voltage values (GDV_CTRL, 0x03).
+
+    sdv:
+      type: uint8-array
+      description: Source driving voltage values (SDV_CTRL, 0x04).
+
+    vcom:
+      type: int
+      description: VCOM voltage (VCOM_VOLTAGE, 0x2C).
+
+    border-waveform:
+      type: int
+      description: Border waveform (BWF_CTRL, 0x3C).
+
+    dummy-line:
+      type: int
+      description: Dummy line period (DUMMY_LINE, 0x3A).
+
+    gate-line-width:
+      type: int
+      description: Gate line width (GATE_LINE_WIDTH, 0x3B).
+
+    display-mode:
+      type: int
+      description: |
+        The DISPLAY_MODE field (bits 2:0) of DISPLAY_UPDATE_CONTROL_2 (0x22)
+        for this profile, plus bit 3 (MODE2) if the value has it set. Absent
+        means the value upstream uses for ssd1680: 0x04 for a full update,
+        0x0C (DISPLAY | MODE2) for a partial one -- and those defaults live
+        in the driver, not here, so that a binding default can never become
+        the value a profile reads (a "default: -1" here would be a ctrl2 of
+        0xff the day dt-tools materialises defaults into the tree).
+
+        This is the knob to turn when a partial update reports success and
+        paints nothing: it selects whether the controller loads its LUT and
+        whether it writes the new frame back to the RAM plane, which is the
+        difference between a real no-flash update and a silent no-op.
+
+    update-ctrl1:
+      type: int
+      description: |
+        UPDATE_CTRL1 (0x21), sent before the activation when present. Absent
+        means the register is never written, which is what upstream does and
+        what this panel has always run with. It selects, among other things,
+        whether the previous frame is read from the RED plane or from the
+        Black/White plane, so it is the second knob to reach for when a
+        partial update behaves as if there were no previous frame.

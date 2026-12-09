@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "display.h"
+#include "panel_il3895.h"
 
 LOG_MODULE_REGISTER(display, LOG_LEVEL_INF);
 
@@ -111,13 +112,19 @@ static const struct device *const epd_spi = DEVICE_DT_GET(DT_NODELABEL(spi22));
  *    that follow an activation therefore require BUSY to go high
  *    first (expect_activity).
  *
- * Rule 2 is what made the profile-forcing write in full_refresh()
- * destructive: ssd16xx_write() issues a MASTER_ACTIVATION itself
- * whenever blanking is off (drivers/display/ssd16xx.c, "if
+ * Rule 2 is what made the profile-forcing write that used to stand in
+ * full_refresh() destructive: ssd16xx_write() issues a MASTER_ACTIVATION
+ * itself whenever blanking is off (drivers/display/ssd16xx.c, "if
  * (!data->blanking_on) ssd16xx_update_display()"), so that write is
  * a real partial update, not a write. The wait after it returned at
  * once, and display_blanking_on() then ran a SW_RESET in the middle
  * of it -- the controller reset while driving the panel.
+ *
+ * Both rules are why the panel runs on app/drivers/display/panel_il3895.c
+ * rather than on ssd16xx.c: that driver's write() could start a waveform,
+ * and a wait that cannot tell "done" from "not started yet" is not a check.
+ * Neither rule is negotiable in anything that talks to this panel, which is
+ * why every BUSY wait in this file uses the same two primitives.
  *
  * wait_panel_idle(): the panel is idle, bounded, so a stuck BUSY
  * can never hang the app (the old epd_power_off waited forever).
@@ -163,6 +170,13 @@ static const struct device *const epd_spi = DEVICE_DT_GET(DT_NODELABEL(spi22));
  * the image, so reporting it as a finished refresh would be a lie
  * and the draw is failed instead. */
 #define FULL_UPDATE_MIN_MS 1000
+/* The same rule for a partial update, scaled to what a partial update is:
+ * a few hundred milliseconds of real waveform. It is not there to catch a
+ * slow panel -- wait_panel_idle()'s expect_activity already refuses an
+ * update that never raised BUSY -- it is there to catch a two-sample blip
+ * being mistaken for a waveform, which is the failure that lets a partial
+ * refresh report success and paint nothing. */
+#define PARTIAL_UPDATE_MIN_MS 20
 #define BUSY_MAX_PHASES 8
 
 /* One BUSY watch: polls the pin and keeps what tells the failure
@@ -680,12 +694,12 @@ static int wait_panel_idle_quiet(int timeout_ms, const char *what)
 	return rc;
 }
 
-/* A GDEY0213B74 full update is a few seconds at room temperature,
- * but the OTP waveform is temperature compensated -- cold panel,
- * longer groups. 10 s was tight enough that a slow-but-healthy
- * refresh looked identical to a dead one. */
+/* How long the activation is given to raise BUSY at all. Distinct from the
+ * "is it over" wait, which is a per-mode Kconfig timeout: an update whose
+ * activation the controller ignored and an update that finished instantly
+ * look identical unless BUSY is required to rise first, and the whole 2026
+ * bring-up of this panel was spent discovering that. */
 #define BUSY_START_TIMEOUT_MS 2000
-#define BUSY_DONE_TIMEOUT_MS 60000
 /* How long BUSY must stay down after the first low before the
  * update is believed over, and how many times it is allowed to
  * re-assert before the wait gives up on it. */
@@ -698,19 +712,38 @@ static int wait_panel_idle_quiet(int timeout_ms, const char *what)
  * more phases and the update was NOT over, which is exactly what
  * the 2026-12-07 log caught (BUSY high again for 81 ms after
  * "refresh done"). Cutting power in one of those gaps leaves the
- * panel showing yesterday's image with a happy log behind it. */
-static int wait_refresh_done(void)
+ * panel showing yesterday's image with a happy log behind it.
+ *
+ * The mode changes three things and only three: how long the update is
+ * allowed to take, what duration is too short to have been a waveform, and
+ * what the log calls it. The verdict rule is the same for both, and that is
+ * the point -- a partial refresh is not allowed a weaker definition of
+ * "it happened" than a full one, because the failure mode of a partial that
+ * never started is indistinguishable, on the glass, from a partial that
+ * painted the wrong thing.
+ *
+ * @bw is the caller's watch, started before MASTER_ACTIVATION was sent: a
+ * watch begun after the command returns can miss BUSY's first rise, which is
+ * the one edge that distinguishes "the controller ignored the activation"
+ * from "the update finished instantly". That distinction is the entire reason
+ * the check exists, so the watch has to cover the command.
+ */
+static int wait_refresh_done(const struct device *disp,
+			     enum panel_epd_mode mode,
+			     struct busy_watch *bw)
 {
-	struct busy_watch bw;
-
-	busy_watch_start(&bw);
-
-	int rc = wait_panel_idle(&bw, BUSY_START_TIMEOUT_MS,
-				 BUSY_DONE_TIMEOUT_MS, true, "full update");
+	const bool partial = mode == PANEL_EPD_PARTIAL;
+	const int done_timeout_ms = partial ?
+		CONFIG_PANEL_IL3895_PARTIAL_TIMEOUT_MS :
+		CONFIG_PANEL_IL3895_FULL_TIMEOUT_MS;
+	const int min_ms = partial ? PARTIAL_UPDATE_MIN_MS
+				   : FULL_UPDATE_MIN_MS;
+	int rc = wait_panel_idle(bw, BUSY_START_TIMEOUT_MS, done_timeout_ms,
+				 true, panel_epd_mode_name(mode));
 
 	for (int restart = 0; rc == 0 && restart < BUSY_MAX_RESTARTS;
 	     restart++) {
-		int64_t again = busy_wait_level(&bw, 1, BUSY_POLL_MS,
+		int64_t again = busy_wait_level(bw, 1, BUSY_POLL_MS,
 						BUSY_CONFIRM_MS);
 
 		if (again < 0) {
@@ -718,24 +751,35 @@ static int wait_refresh_done(void)
 		}
 		LOG_WRN("BUSY rose again at %lld ms -- the update had more "
 			"phases, still waiting", again);
-		rc = wait_panel_idle(&bw, 0, BUSY_DONE_TIMEOUT_MS, false,
-				     "rest of full update");
+		rc = wait_panel_idle(bw, 0, done_timeout_ms, false,
+				     "rest of update");
 	}
 
-	int64_t total = k_uptime_get() - bw.t0;
+	int64_t total = k_uptime_get() - bw->t0;
 
 	if (rc != 0) {
 		return rc;
 	}
-	if (total < FULL_UPDATE_MIN_MS) {
-		LOG_ERR("full update \"finished\" in %lld ms -- this panel "
-			"needs seconds, so the pixel electrodes were never "
-			"driven; not reporting success", total);
-		busy_log_phases(&bw, "short full update");
+	if (total < min_ms) {
+		/* The check that turned a 1-in-10 failure rate into a
+		 * number. A partial update that "completed" in a few
+		 * milliseconds painted nothing, and without this line the
+		 * log would have said ok and the shadow would have been
+		 * updated to match a panel showing something else -- which
+		 * is how a partial-refresh project accumulates a week of
+		 * ghosts and a clean log.
+		 */
+		LOG_ERR("%s \"finished\" in %lld ms -- below the %d ms a real "
+			"%s waveform takes, so the pixel electrodes were never "
+			"driven; not reporting success",
+			panel_epd_mode_name(mode), total, min_ms,
+			panel_epd_mode_name(mode));
+		busy_log_phases(bw, "short update");
 		return -EIO;
 	}
-	busy_log_phases(&bw, "full update");
-	LOG_INF("full update ran %lld ms measured", total);
+	busy_log_phases(bw, panel_epd_mode_name(mode));
+	LOG_INF("%s update ran %lld ms measured (ctrl2 0x%02x)",
+		panel_epd_mode_name(mode), total, panel_epd_last_ctrl2(disp));
 	return 0;
 }
 
@@ -764,6 +808,33 @@ static void nap(int ms, const char *why)
 #define EPD_HEIGHT (DT_PROP(DT_NODELABEL(epd), height) & ~7)
 
 static uint8_t fb[EPD_WIDTH * EPD_HEIGHT / 8];
+
+/* The frame the panel is showing, as far as we know.
+ *
+ * The panel has no memory of this: its VCC is removed between draws, and
+ * with it both of its RAM planes, including the RED plane a partial update
+ * diffs against. So the "previous frame" a partial update needs has to live
+ * here, in the one memory that survives, and be written back to the panel
+ * every time -- which is why panel_epd_write_frame() takes it as an
+ * argument instead of assuming the controller remembers.
+ *
+ * The invariant is what makes this safe to use at all: shadow holds fb as
+ * last *verified painted*, and it is updated only after wait_refresh_done()
+ * has seen BUSY rise and hold low, and cleared on any failure. A shadow that
+ * lies is worse than no shadow -- the panel would diff the new frame against
+ * an image nobody painted, produce a plausible-looking result with ghosts of
+ * a frame from three updates ago, and every log line would say success.
+ */
+static uint8_t shadow[EPD_WIDTH * EPD_HEIGHT / 8];
+static bool shadow_valid;
+
+/* Consecutive partial refreshes since the last full one. Charge builds up
+ * in the crystal when pixels are not driven through both extremes, so this
+ * is bounded by CONFIG_PANEL_IL3895_MAX_PARTIALS rather than by optimism.
+ */
+static unsigned int partials_since_full;
+static uint64_t draws_full;
+static uint64_t draws_partial;
 
 /*
  * VTILED layout -- this was the bug. The ssd16xx driver reports
@@ -1051,25 +1122,25 @@ static int fit_scale(const char *s, int max_scale, int min_scale)
  * so its registers survived and the redraw worked -- the DK
  * "it worked" never really exercised the wake path.
  *
- * The one caveat, read from the Zephyr v4.4 ssd16xx driver:
- * ssd16xx_controller_init() only runs once, at boot
- * (DEVICE_DT_DEFINE, ssd16xx_init). After a power-off the
- * panel's registers are back at defaults, but the driver's
- * RAM still thinks the FULL profile is active, and
- * ssd16xx_set_profile() returns early when
- * type == data->profile, so a plain full refresh would NOT
- * rewrite GDO / border waveform / entry mode. The LUT and
- * temperature ARE reloaded on every full refresh
- * (update_display, LOAD_LUT | LOAD_TEMPERATURE), so a plain
- * redraw may still paint correctly -- but it is not
- * guaranteed. full_refresh(force_profile=true) therefore
- * does a partial write first: that switches the driver to
- * the PARTIAL profile (rewriting all profile registers),
- * and the full refresh that follows switches it back to
- * FULL (rewriting them again). One extra partial refresh
- * per draw, in exchange for a guaranteed re-init.
- * If a draw paints correctly WITHOUT the partial step,
- * the trick can be dropped.
+ * Why the forked driver is the fix, not the config. Under the Zephyr
+ * v4.4 ssd16xx driver this whole path was a workaround:
+ * ssd16xx_controller_init() ran once at boot, and after a power-off the
+ * panel's registers were back at defaults while the driver's RAM still
+ * believed the FULL profile was active -- ssd16xx_set_profile() returns
+ * early when type == data->profile. A plain full refresh therefore did NOT
+ * rewrite GDO / border waveform / entry mode. The LUT and temperature ARE
+ * reloaded on every activation, so a redraw might still paint, but nothing
+ * guaranteed it, so every draw paid for an extra full-frame write whose only
+ * job was to make the driver resend registers it should have sent anyway --
+ * and, because ssd16xx_write() activates when blanking is off, that write
+ * was a refresh in its own right.
+ *
+ * panel_epd_configure() is that register write, as a call with no side
+ * effects: no activation, no cache to be wrong about (the application calls
+ * it after every power-up, which is when the hardware needs it), and a
+ * bounded wait instead of an unbounded one wherever BUSY is consulted.
+ * The extra write is gone, which is ~3.75 kB of SPI per plane per draw
+ * at the 1 MHz this bus runs.
  */
 static void epd_power_off_budget(int busy_budget_ms)
 {
@@ -1197,20 +1268,30 @@ static void panel_pads_log(const char *when)
 
 /* Leave the HAT switched off from boot, not from the first draw.
  *
- * RST is the HAT's power switch, and the panel driver's own init drives it
- * high -- so from that moment until the first draw called epd_power_off(),
- * the board carried the HAT's whole quiescent current to serve a panel with
- * nothing to show. On a device that idles at 36 uA with the radio connected,
- * that was the largest single consumer between boots, paid purely for the
- * privilege of having started up.
+ * RST is the HAT's power switch, and it belongs to the MIPI DBI SPI driver,
+ * which configures it to its inactive level at init (drivers/mipi_dbi/
+ * mipi_dbi_spi.c: gpio_pin_configure_dt(&config->reset, GPIO_OUTPUT_INACTIVE)).
+ * RST is declared active-low, so "inactive" is physical high, which is the
+ * LDO enabled. Without this function the board carried the HAT's whole
+ * quiescent current from that moment until the first draw called
+ * epd_power_off(), to serve a panel with nothing to show. On a device that
+ * idles at 36 uA with the radio connected, that was the largest single
+ * consumer between boots, paid purely for the privilege of having started up.
+ *
+ * The forked panel driver deliberately has no opinion about RST for this
+ * reason: the rail is gated by a pin the DBI driver already owns and the
+ * application already pulses, and a driver that touches it from init is how
+ * a 40 uA device ends up refreshing at boot.
  *
  * APPLICATION/90, deliberately after CONFIG_DISPLAY_INIT_PRIORITY (85, also
- * APPLICATION): the driver has done its reset and its OTP waveform load by
- * then, and those registers die with the rail -- which is what the profile
- * forcing in full_refresh() is for, not a loss to work around. Every draw
- * powers the HAT up, pulses a reset and forces the profile, so a panel
- * switched off here arrives at the next one in exactly the state a cold
- * panel arrives in. This runs on the main thread before main(), which is
+ * APPLICATION) and after MIPI_DBI's own init: by then every driver that
+ * wants these pins has taken them, and nothing that follows can be surprised
+ * by the rail disappearing. Whatever the controller was configured with dies
+ * with the rail, which is why every draw calls panel_epd_configure() rather
+ * than assuming anything survived. Every draw powers the HAT up, pulses a
+ * reset and configures the controller from scratch, so a panel switched off
+ * here arrives at the next one in exactly the state a cold panel arrives in.
+ * This runs on the main thread before main(), which is
  * also the safety argument: draws only start from the app thread after
  * main(), so no update can begin under this and get its power cut.
  *
@@ -1239,6 +1320,13 @@ static void panel_pads_log(const char *when)
  * Assert RST, hold past the driver's own reset delay, then release the pad:
  * the HAT's pull-down keeps it low, so the rail falls on a controller that is
  * already dark and held in reset rather than on one mid-waveform.
+ *
+ * (1) above is history now: the forked driver's init refreshes nothing, so a
+ * BUSY that is high at boot has no benign cause left -- it is a panel left
+ * latched mid-waveform by a rail that came off without a goodbye, or a
+ * floating pad. The policy is unchanged either way, and deliberately so: a
+ * boot sequence that depends on what the panel is doing is the one that
+ * failed twice.
  *
  * The 250 ms BUSY wait inside the power-off below is a check, not a gate: on
  * a quiet panel it proves it was quiet before we cut, and on a busy or
@@ -1467,123 +1555,150 @@ void epd_power_on(void)
 		k_uptime_get() - t0);
 }
 
-/*
- * Whatever is in fb, as a FULL refresh. With force_profile=true
- * (after a power-off/on cycle, see epd_power_on above) a partial
- * write goes first, to force the driver out of its remembered
- * FULL profile and back in -- that is what rewrites the panel
- * registers the power cycle lost. With force_profile=false
- * (first boot, controller_init already ran) it is just the
- * full refresh.
- *
- * Returns 0 only if the refresh actually ran (BUSY went high
- * then low -- see wait_refresh_done). A blind sleep used to
- * stand here; it could not tell a real refresh from a lost
- * activation, which is how the 1-in-10 failures stayed invisible.
+/* One draw at a time, and this is not ceremony: the app thread and the
+ * shell can both want the panel, and two interleaved draws on this device
+ * do not produce two pictures -- they produce a power cut in the middle of
+ * someone else's waveform and a BUSY watch timing someone else's refresh.
+ * The framebuffer belongs to whoever holds this, which is the whole
+ * question: fb, shadow and the counters are one shared state machine.
  */
-static int full_refresh(const struct device *disp, bool force_profile)
+static K_MUTEX_DEFINE(draw_lock);
+
+/*
+ * How different fb is from what is on the glass, in percent of framebuffer
+ * bytes. Bytes rather than pixels because a byte compare is 3750 loads with
+ * no popcount, and because the question being asked is "is this a small
+ * change or a big one" -- the answer is the same either way, and the byte
+ * answer is the one the VTILED layout makes free.
+ */
+static unsigned int frame_diff_percent(void)
 {
-	struct display_buffer_descriptor desc = {
-		.buf_size = sizeof(fb),
-		.width = EPD_WIDTH,
-		.height = EPD_HEIGHT,
-		/* pitch is in PIXELS between consecutive rows, not bytes.
-		 * ssd16xx rejects pitch < width with -EINVAL ("Pitch is
-		 * smaller than width"), and pitch > width with -ENOTSUP,
-		 * so for a full-frame write pitch must equal the width. */
-		.pitch = EPD_WIDTH,
-	};
+	unsigned int diff = 0;
 
-	if (force_profile) {
-		/* This line is not a write. ssd16xx_write() calls
-		 * ssd16xx_update_display() whenever blanking is off,
-		 * so it ends in a MASTER_ACTIVATION: the panel starts
-		 * a real partial update here. The line still earns
-		 * its keep for the profile trick -- the driver
-		 * switches FULL -> PARTIAL and rewrites the profile
-		 * registers the power cycle lost -- but the update it
-		 * triggers must finish before display_blanking_on()
-		 * below, because that one runs ssd16xx_set_profile(),
-		 * which starts with a SW_RESET: resetting the
-		 * controller while it is driving the panel is how you
-		 * lose an update. Until 2026-12-07 the wait here
-		 * returned on the first low sample, i.e. instantly,
-		 * so the reset landed mid-update every time.
-		 *
-		 * Failing this wait is not fatal: the registers get
-		 * rewritten either way, and refusing to draw because
-		 * a housekeeping update did not report itself would
-		 * be trading one blank panel for a guaranteed one. */
-		int64_t t0 = k_uptime_get();
-		int ret = display_write(disp, 0, 0, &desc, fb);
-
-		/* Timing this is not paranoia: a write that returns 0
-		 * in no time at all did not move 3840 bytes over a
-		 * 1 MHz SPI (~31 ms of wire time for the payload
-		 * alone, more with the per-page commands). "All
-		 * writes returned 0" is only evidence if the clock
-		 * says they took the time they cost. */
-		LOG_INF("profile-forcing partial update triggered: %d "
-			"(expect 0) in %lld ms", ret, k_uptime_get() - t0);
-		if (ret < 0) {
-			return ret;
-		}
-
-		struct busy_watch bw;
-
-		busy_watch_start(&bw);
-		/* expect_activity = false, and that is a measurement, not a
-		 * relaxation: on the board that paints correctly this update
-		 * never raised BUSY once, in either attempt (0/51 samples
-		 * high, twice). It exists to make the driver resend its
-		 * profile and OTP after a power cycle; it is not a waveform,
-		 * so demanding a BUSY pulse from it spent 500 ms of sleep per
-		 * draw to print a warning that was wrong every time. Wait
-		 * for BUSY to be idle, which is all this step can be asked
-		 * to be, and let wait_refresh_done() below be the one that
-		 * has to prove a refresh happened. */
-		ret = wait_panel_idle(&bw, 0, 5000, false,
-				      "profile-forcing partial update");
-		if (ret == 0) {
-			busy_log_phases(&bw, "profile-forcing partial update");
-		} else {
-			/* The phases are already in wait_panel_idle's
-			 * error line; do not dump them a second time. */
-			LOG_WRN("proceeding regardless -- the profile reset "
-				"below happens either way");
-		}
+	for (size_t i = 0; i < sizeof(fb); i++) {
+		diff += fb[i] != shadow[i];
 	}
 
-	display_blanking_on(disp);
+	return (unsigned int)((diff * 100U) / sizeof(fb));
+}
+
+/* Shell override: -1 decides per frame, otherwise force full or partial.
+ * Forced partial is not a toy -- it is how a bench run gets N consecutive
+ * partials to look at for ghosting, instead of waiting for the policy to
+ * choose one. */
+static int forced_mode = -1;
+
+/* Same idea for DEEP_SLEEP_MODE: -1 means "do what the devicetree says".
+ * 1 and 0 are bench settings, because "does this panel behave differently
+ * after 0x10" is a question you can only answer by flipping it between
+ * draws on one battery, not by reflashing per data point. */
+static int deep_sleep_override = -1;
+
+static enum panel_epd_mode choose_mode(const struct device *disp)
+{
+	if (forced_mode >= 0) {
+		return forced_mode == PANEL_EPD_PARTIAL ? PANEL_EPD_PARTIAL
+							: PANEL_EPD_FULL;
+	}
+
+	if (!IS_ENABLED(CONFIG_PANEL_IL3895_PARTIAL) ||
+	    !panel_epd_partial_supported(disp)) {
+		return PANEL_EPD_FULL;
+	}
+
+	/* Nothing verified on the glass: there is nothing to diff against,
+	 * and a partial update whose "previous frame" is a guess paints
+	 * something plausible and wrong. */
+	if (!shadow_valid) {
+		return PANEL_EPD_FULL;
+	}
+
+	if (partials_since_full >= CONFIG_PANEL_IL3895_MAX_PARTIALS) {
+		return PANEL_EPD_FULL;
+	}
+
+	if (frame_diff_percent() >
+	    CONFIG_PANEL_IL3895_PARTIAL_MAX_DIFF_PERCENT) {
+		return PANEL_EPD_FULL;
+	}
+
+	return PANEL_EPD_PARTIAL;
+}
+
+/*
+ * Paint whatever is in fb with one verified refresh, and nothing else.
+ *
+ * Three calls, in this order, and only the last one can start a waveform:
+ * configure (registers, from scratch, because the panel has been without
+ * power since anything set them), write_frame (both RAM planes), activate
+ * (0x22 + MASTER_ACTIVATION). That separation is the reason the driver was
+ * forked: the call that used to stand here asked the upstream driver to
+ * resend its profile registers and got, in addition, an unrequested
+ * MASTER_ACTIVATION and 11250 bytes of SPI -- every draw, on a device whose
+ * whole design is a duty cycle.
+ *
+ * @prev is the frame on the glass; required for a partial, ignored for a
+ * full one. The caller passes the shadow, and only a verified draw may
+ * update it.
+ *
+ * Returns 0 only if the refresh verifiably ran: BUSY rose, held low, and
+ * stayed down through a confirmation window. A blind sleep used to stand
+ * here, and it could not tell a real refresh from a lost activation --
+ * which is how the 1-in-10 failures stayed invisible for a week.
+ */
+static int panel_draw(const struct device *disp, enum panel_epd_mode mode,
+		      const uint8_t *prev)
+{
 	int64_t t0 = k_uptime_get();
-	int ret = display_write(disp, 0, 0, &desc, fb);
+	int err;
 
-	LOG_INF("display_write: %d (expect 0) in %lld ms", ret,
-		k_uptime_get() - t0);
-	if (ret < 0) {
-		return ret;
+	err = panel_epd_configure(disp, mode);
+	if (err < 0) {
+		LOG_ERR("%s configure failed (%d) -- panel not listening?",
+			panel_epd_mode_name(mode), err);
+		return err;
 	}
-	display_blanking_off(disp);
+
+	err = panel_epd_write_frame(disp, fb, prev);
+	if (err < 0) {
+		LOG_ERR("%s frame write failed (%d)",
+			panel_epd_mode_name(mode), err);
+		return err;
+	}
+
+	/* Timing is evidence: every write here returns 0 whatever happened,
+	 * because SPI is write-only, and "all writes returned 0" is only
+	 * worth anything if the clock says they took the time their bytes
+	 * cost. At the 1 MHz this runs at, one plane is ~30 ms of wire. */
+	LOG_INF("%s: %zu bytes written in %lld ms", panel_epd_mode_name(mode),
+		panel_epd_frame_size(disp) *
+		(mode == PANEL_EPD_PARTIAL ? 2 : 1),
+		k_uptime_get() - t0);
+
+	struct busy_watch bw;
+
+	/* Started before the activation, not after it. BUSY can rise within
+	 * microseconds of MASTER_ACTIVATION, and a watch that begins when the
+	 * command has returned can miss the beginning of the very thing it is
+	 * here to confirm -- the same lesson epd_power_on() learned about the
+	 * reset pulse. */
+	busy_watch_start(&bw);
+
+	err = panel_epd_activate(disp);
+	if (err < 0) {
+		LOG_ERR("%s activation failed (%d)",
+			panel_epd_mode_name(mode), err);
+		return err;
+	}
 
 	if (EPD_BLIND_REFRESH) {
-		/* One refresh with BUSY as an observer only: watch the
-		 * pin for the statistics, act on nothing at all, and let
-		 * the update take the time a full update needs. Every
-		 * conclusion in this session has been drawn from that
-		 * one pin; this is the run where nothing depends on it.
-		 *
-		 * "ok" here means "the commands went out and the panel
-		 * was left alone for the whole update", NOT "the panel
-		 * painted" -- only the panel can answer that one. */
-		struct busy_watch bw;
-
-		busy_watch_start(&bw);
+		/* One refresh with BUSY as an observer only: watch the pin
+		 * for statistics, act on nothing at all, and let the update
+		 * take the time it takes. "ok" here means "the commands went
+		 * out and the panel was left alone", NOT "the panel painted"
+		 * -- only the glass can answer that one. */
 		(void)busy_wait_level(&bw, 0, EPD_BLIND_WAIT_MS,
 				      EPD_BLIND_WAIT_MS);
-		/* Same pin, three terminations, while the panel is
-		 * supposedly driving it. If the duty cycle follows the
-		 * pull, nothing is driving it and the refresh readings
-		 * were never the panel talking. */
 		if (EPD_HW_PROBES) {
 			busy_pin_scan("mid blind wait, panel supposedly updating");
 		}
@@ -1595,8 +1710,7 @@ static int full_refresh(const struct device *disp, bool force_profile)
 		return 0;
 	}
 
-	LOG_INF("full refresh triggered, waiting for BUSY");
-	return wait_refresh_done();
+	return wait_refresh_done(disp, mode, &bw);
 }
 
 /*
@@ -1620,8 +1734,15 @@ static int full_refresh(const struct device *disp, bool force_profile)
  * ran milliseconds after power-on -- too early to trust -- so
  * the first draw gives the rail half a second to settle.
  * Later draws skip the wait; the rail is settled by then.
+ *
+ * Every retry is a FULL refresh. A failed attempt leaves the panel showing
+ * something nobody can characterize -- it may have half-painted, or not have
+ * painted at all -- and a partial update on top of an unknown frame is how
+ * ghosting becomes permanent. So the shadow is dropped on any failure and
+ * the next attempt pays full price, which is also the only price at which
+ * the panel can be brought back to a known state.
  */
-static int draw_with_retry(const struct device *disp)
+static int draw_with_retry_locked(const struct device *disp)
 {
 	static bool first_draw = true;
 
@@ -1631,24 +1752,88 @@ static int draw_with_retry(const struct device *disp)
 	}
 
 	for (int attempt = 1; attempt <= 3; attempt++) {
+		enum panel_epd_mode mode = attempt == 1 ? choose_mode(disp)
+							: PANEL_EPD_FULL;
+		const uint8_t *prev = mode == PANEL_EPD_PARTIAL ? shadow
+								: NULL;
+		unsigned int changed = shadow_valid ? frame_diff_percent()
+						    : 100;
+
 		epd_power_on();
-		int ret = full_refresh(disp, true);
+
+		int ret = panel_draw(disp, mode, prev);
 
 		if (ret == 0) {
-			LOG_INF("draw ok on attempt %d", attempt);
-			/* Keep VCC on for a moment after the update
-			 * is verifiably over. BUSY going low is the
-			 * end of the drive phases, not necessarily
-			 * the end of the controller's own work, and
-			 * the driver never puts this panel into deep
-			 * sleep -- pulling VCC the instant BUSY
-			 * falls is what a panel that "reported ok
-			 * and painted nothing" looks like. */
+			draws_full += mode == PANEL_EPD_FULL;
+			draws_partial += mode == PANEL_EPD_PARTIAL;
+			partials_since_full = mode == PANEL_EPD_PARTIAL ?
+				partials_since_full + 1 : 0;
+
+			/* The glass now shows fb, and this is the only place
+			 * that gets to say so.
+			 *
+			 * Blind mode is the one case that may not say it:
+			 * with EPD_BLIND_REFRESH nothing verified the update,
+			 * so a shadow certified here would be exactly the
+			 * thing this file exists to prevent -- a "previous
+			 * frame" that lies, and the next partial would paint
+			 * against it and look plausible doing so.
+			 */
+			memcpy(shadow, fb, sizeof(shadow));
+			shadow_valid = !EPD_BLIND_REFRESH;
+
+			LOG_INF("draw ok on attempt %d: %s update, %u%% of the "
+				"frame changed, %u partials since the last full",
+				attempt, panel_epd_mode_name(mode), changed,
+				partials_since_full);
+
+			/* Ask the panel to sleep before the rail goes, if it
+			 * wants to. It does not replace cutting power -- 40
+			 * uA was measured with the rail removed -- it is the
+			 * polite version, and the one to measure against the
+			 * meter if the rail ever has to stay up
+			 * (EPD_KEEP_POWERED), because a controller left
+			 * awake on a live rail is the ~110 uA regression
+			 * this project already found once.
+			 */
+			if (deep_sleep_override >= 0 ? deep_sleep_override
+						     : panel_epd_wants_deep_sleep(disp)) {
+				int ds = panel_epd_deep_sleep(disp);
+
+				if (ds < 0) {
+					/* Not a draw failure: the image is
+					 * already on the glass and verified,
+					 * and the rail is about to come off
+					 * anyway. Worth logging, because a
+					 * deep sleep that never completes is
+					 * how a 0x10 that the controller
+					 * ignores looks identical to one that
+					 * worked, on a meter. */
+					LOG_WRN("deep sleep did not complete "
+						"(%d)", ds);
+				}
+			}
+
+			/* Keep VCC on for a moment after the update is
+			 * verifiably over, in both modes and deliberately
+			 * unchanged between them: BUSY going low is the end of
+			 * the drive phases, not necessarily the end of the
+			 * controller's own work, and pulling VCC the instant
+			 * BUSY falls is what a panel that "reported ok and
+			 * painted nothing" looks like. Same cost per draw in
+			 * both modes also means a current comparison measures
+			 * the waveform and nothing else. */
 			nap(200, "panel to settle after the update");
 			epd_power_off();
 			return 0;
 		}
-		/* A stalled refresh (BUSY high, -EIO) is the one case
+
+		/* Whatever is on the glass now, we cannot say what it is.
+		 * Better an extra full refresh than a partial against a lie. */
+		shadow_valid = false;
+		partials_since_full = 0;
+
+		/* A stalled refresh (BUSY high, -ETIMEDOUT) is the one case
 		 * worth watching instead of repowering immediately:
 		 * cutting power cannot tell "the update needs longer
 		 * than we allowed" from "the update is dead", and the
@@ -1657,7 +1842,7 @@ static int draw_with_retry(const struct device *disp)
 		 * -- if BUSY falls during this window, the panel was
 		 * healthy and the old 10 s timeout was the whole
 		 * bug. */
-		if (ret == -EIO && attempt == 1) {
+		if (ret == -ETIMEDOUT && attempt == 1) {
 			busy_trace("stalled refresh, power left on", 30000);
 		}
 		LOG_WRN("draw attempt %d failed (%d), repowering and retrying",
@@ -1669,6 +1854,67 @@ static int draw_with_retry(const struct device *disp)
 	return -EIO;
 }
 
+static int draw_with_retry(const struct device *disp)
+{
+	int ret;
+
+	k_mutex_lock(&draw_lock, K_FOREVER);
+	ret = draw_with_retry_locked(disp);
+	k_mutex_unlock(&draw_lock);
+
+	return ret;
+}
+
+/* --- what the policy layer decided, for the shell ---------------------
+ *
+ * These are accessors rather than globals because the two things worth
+ * reading are invariants (shadow_valid) and the two things worth setting
+ * change what the next draw does (forced_mode, deep_sleep_override). Going
+ * through functions keeps the invariant in one file: nothing outside can
+ * make a partial update believe there is a frame on the glass.
+ */
+void epd_policy_get(struct epd_policy_stats *s)
+{
+	s->shadow_valid = shadow_valid;
+	s->partials_since_full = partials_since_full;
+	s->draws_full = draws_full;
+	s->draws_partial = draws_partial;
+	s->forced_mode = forced_mode;
+	s->deep_sleep_override = deep_sleep_override;
+}
+
+void epd_policy_set_forced_mode(int mode)
+{
+	forced_mode = mode;
+	LOG_INF("refresh mode %s", mode < 0 ? "auto" :
+		panel_epd_mode_name((enum panel_epd_mode)mode));
+}
+
+void epd_policy_invalidate(void)
+{
+	/* Not just the flag: zeroing the shadow means a partial that somehow
+	 * happens later compares against all-white rather than against
+	 * whatever the last verified frame was, which is wrong in a way that
+	 * would be visible on the glass instead of silently plausible.
+	 */
+	memset(shadow, 0xff, sizeof(shadow));
+	shadow_valid = false;
+	partials_since_full = 0;
+	LOG_INF("shadow dropped: next draw is a full refresh");
+}
+
+void epd_policy_set_deep_sleep(int on)
+{
+	deep_sleep_override = on;
+}
+
+int epd_policy_repaint(void)
+{
+	const struct device *disp = DEVICE_DT_GET(DT_CHOSEN(zephyr_display));
+
+	return draw_with_retry(disp);
+}
+
 /*
  * Draw an arbitrary string from an MQTT payload, centered and as
  * big as the panel will take.
@@ -1678,12 +1924,19 @@ static int draw_with_retry(const struct device *disp)
  * text as a PARTIAL write with blind 10 ms sleeps and no BUSY
  * check anywhere -- so a lost activation was invisible (all
  * writes return 0) and the text itself was drawn with the short
- * partial waveform, which ghosts. It now renders the text into
- * the framebuffer and paints it with ONE verified full refresh
- * (full_refresh does the profile-forcing partial write first,
- * then the full update), retried up to 3 times with a fresh
- * power cycle + reset pulse between attempts. The separate
- * all-white clear is gone: a full refresh already rewrites
+ * partial waveform regardless of what was on the glass, which
+ * ghosts. It now renders the text into the framebuffer and paints
+ * it with ONE verified refresh, retried up to 3 times with a fresh
+ * power cycle + reset pulse between attempts.
+ *
+ * Whether that refresh is full or partial is draw_with_retry()'s call, and
+ * the rule that makes a partial safe here is the one the old code lacked:
+ * the shadow has to be verified-painted and the change has to be small. A
+ * text payload that replaces a dashboard changes most of the frame and so
+ * takes the full waveform anyway; the partial path is for the second and
+ * third payload of a series, where the digits are what moved.
+ *
+ * The separate all-white clear is gone: a full refresh already rewrites
  * every pixel, so there is nothing for a clear to wipe.
  *
  * Returns 0 if the text is on the screen, -EIO/-ETIMEDOUT

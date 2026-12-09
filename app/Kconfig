@@ -29,4 +29,6 @@ config APP_MQTT_PAYLOAD_SIZE
 	int "Size of MQTT payload in bytes"
 	default 128
 
+rsource "drivers/Kconfig"
+
 source "Kconfig.zephyr"

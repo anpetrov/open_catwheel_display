@@ -1,0 +1,139 @@
+# Copyright (c) 2026 Open Catwheel Display
+# SPDX-License-Identifier: Apache-2.0
+
+config PANEL_IL3895
+	bool "Forked SSD1680-class (IL3895) e-paper panel driver"
+	default y
+	select DISPLAY
+	# MIPI_DBI, not MIPI_DBI_SPI: the SPI-mode DBI controller is already
+	# `default y` on a zephyr,mipi-dbi-spi node, and selecting it here
+	# from a symbol whose own dependency it cannot see is how Kconfig
+	# ends up with "assigned the value n but got y". Same selection the
+	# ssd16xx driver makes, for the same reason.
+	select MIPI_DBI
+	select SPI
+	help
+	  Out-of-tree fork of drivers/display/ssd16xx.c for the Waveshare
+	  2.13inch e-Paper HAT, with the refresh sequencing made explicit:
+	  configure, write the two RAM planes, activate. The upstream driver
+	  starts a refresh from inside its write() depending on a "blanking"
+	  flag, caches its profile across a power cycle, and waits for BUSY
+	  without a bound; all three are on the battery path of this device.
+
+	  Note that src/display.c calls this driver directly, so turning it
+	  off does not fall back to upstream -- it breaks the link. To compare
+	  against upstream, restore the node's "solomon,ssd1680" compatible
+	  and the display_write() calls git history has, not this option.
+
+if PANEL_IL3895
+
+config PANEL_IL3895_PARTIAL
+	bool "Use partial (no-flash) refreshes when the frame barely changed"
+	default y
+	help
+	  Paint with the short waveform, which diffs the new frame against
+	  the previous one, instead of the ~2.5 s full waveform that drives
+	  every pixel through both extremes.
+
+	  The application keeps the frame that is on the glass in its own
+	  memory and writes it to the RED plane on every partial update, so
+	  the comparison the controller makes is against something real even
+	  though the panel lost power since that frame was painted.
+
+config PANEL_IL3895_MAX_PARTIALS
+	int "Force a full refresh after this many partial refreshes"
+	depends on PANEL_IL3895_PARTIAL
+	default 20
+	range 1 1000
+	help
+	  A short waveform does not drive pixels through both extremes, so
+	  charge accumulates in the crystal and ghosts build up. The vendor
+	  guidance is "fully refresh after several partial updates" without
+	  saying how many; this is the knob, and the right value is whatever
+	  the glass looks like after a week, not a number from a datasheet.
+
+	  20 is a starting point: at 100 updates/day that is a full refresh
+	  every few minutes, which costs ~2.5 s of the day and keeps any
+	  ghosting from surviving the morning.
+
+config PANEL_IL3895_PARTIAL_MAX_DIFF_PERCENT
+	int "Use a full refresh when more than this share of the frame changed"
+	depends on PANEL_IL3895_PARTIAL
+	default 40
+	range 1 100
+	help
+	  Percentage of framebuffer *bytes* that differ between the frame on
+	  the glass and the frame to paint. A big change is both the case
+	  where a partial update ghosts worst and the case where the time it
+	  saves is smallest, so it is the one worth paying full price for.
+
+	  Bytes, not pixels: comparing bytes is 3750 loads and is exact about
+	  which columns of the framebuffer differ, which is what the VTILED
+	  layout makes cheap. Percentages of pixels would need a popcount per
+	  byte for a coarser number.
+
+config PANEL_IL3895_PARTIAL_TIMEOUT_MS
+	int "How long to wait for BUSY to fall after a partial activation"
+	default 2000
+	range 100 30000
+	help
+	  A partial waveform is a few hundred milliseconds. The timeout has
+	  to be long enough that a cold panel is not called a failure and
+	  short enough that a stuck one costs seconds, not the ten seconds a
+	  full refresh is allowed.
+
+	  Both timeouts are verdicts, not sleeps: wait_refresh_done() in
+	  src/display.c requires BUSY to rise and then hold low, so a refresh
+	  that finishes early is detected early and one that never started is
+	  a failure rather than a success with an empty panel.
+
+config PANEL_IL3895_FULL_TIMEOUT_MS
+	int "How long to wait for BUSY to fall after a full activation"
+	default 60000
+	range 1000 120000
+	help
+	  The number in use all along, kept deliberately: a cold panel's OTP
+	  waveform is temperature compensated and takes longer, and the two
+	  ways to be wrong about this timeout are asymmetric. Too short turns
+	  a slow but healthy refresh into a failure and a retry; too long
+	  costs a battery that is about to be flat anyway. Generous is the
+	  correct direction.
+
+config PANEL_IL3895_RED_RAM_ON_FULL
+	bool "Also write the previous-frame plane during a full refresh"
+	default n
+	help
+	  Upstream does this, and it is what makes its own partial path work
+	  when the panel keeps power: the RED plane then holds what the glass
+	  shows, so the next partial can diff against it.
+
+	  Unnecessary here and 3750 bytes of SPI per draw: the application
+	  keeps the previous frame itself and panel_epd_write_frame() always
+	  writes both planes for a partial. Say yes only if you intend to
+	  trust the controller's copy -- for instance to read RAM back over
+	  MISO, which is not wired on this HAT.
+
+config PANEL_IL3895_DEEP_SLEEP_TIMEOUT_MS
+	int "How long to wait for BUSY after DEEP_SLEEP_MODE"
+	default 500
+	range 50 5000
+	help
+	  The vendor demo waits here with no bound at all. This one gives up
+	  and lets the application take the rail away, which is the same
+	  policy as everywhere else in this driver.
+
+config PANEL_IL3895_SHELL
+	bool "Panel shell commands"
+	depends on SHELL
+	default y
+	help
+	  "panel" commands to force a refresh mode, repaint the current
+	  framebuffer, report what the last draws cost, and toggle deep
+	  sleep -- so that a bench comparison is a couple of typed commands
+	  instead of a reflash per data point.
+
+module = PANEL_IL3895
+module-str = panel_il3895
+source "${ZEPHYR_BASE}/subsys/logging/Kconfig.template.log_config"
+
+endif # PANEL_IL3895

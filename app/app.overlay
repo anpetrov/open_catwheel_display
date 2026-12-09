@@ -12,7 +12,41 @@
         #size-cells = <0>;
 
         epd: ssd16xxfb@0 {
-            compatible = "gooddisplay,gdey0213b74", "solomon,ssd1680";
+            /* Forked driver: app/drivers/display/panel_il3895.c.
+             *
+             * Not "solomon,ssd1680" any more, deliberately: that compatible
+             * instantiates zephyr/drivers/display/ssd16xx.c, which starts a
+             * refresh from inside its write() depending on a "blanking"
+             * flag, caches its refresh profile across a power cycle, and
+             * waits for BUSY with no bound. All three are on this device's
+             * battery path. Two drivers on one node would be worse than
+             * either, so CONFIG_SSD16XX is off in prj.conf and the compatible
+             * is ours.
+             *
+             * Geometry and the profile values below are unchanged from the
+             * upstream configuration this panel has been running with, and
+             * match zephyr/boards/shields/waveshare_epaper/'s own
+             * gdey0213b74 overlay -- the in-tree reference for 250 x 122 on
+             * an SSD1680-class controller.
+             *
+             * The "partial" child is what enables partial refresh; delete it
+             * and the driver refuses a partial with -ENOTSUP and the app
+             * falls back to full. Its waveform comes from the controller's
+             * OTP, exactly as a full refresh's does today. Two knobs exist
+             * for when a partial reports success and paints nothing, and
+             * both are per-profile: display-mode (the DISPLAY_MODE bits of
+             * register 0x22; the driver's default is upstream's 0x0C, and
+             * 0x05 is the other common choice) and update-ctrl1 (register
+             * 0x21, which upstream never writes at all).
+             *
+             * mipi-max-frequency stays at the 1 MHz it has always used, so
+             * that the before/after current measurement compares a partial
+             * update against a full one and nothing else. The panel and the
+             * in-tree overlay for this geometry both run at 4 MHz; when the
+             * refresh work lands, that change alone takes ~45 ms off every
+             * draw and is worth measuring on its own, not smuggled in here.
+             */
+            compatible = "catwheel,il3895";
             reg = <0>;
             mipi-max-frequency = <1000000>;
             /* Vendor spec: Waveshare 2.13inch e-Paper HAT

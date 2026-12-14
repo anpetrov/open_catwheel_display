@@ -1,0 +1,114 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="700" viewBox="0 0 1280 700">
+<title>Catwheel display — what a draw costs</title>
+<style>
+text { font-family: "DejaVu Sans Condensed","DejaVu Sans",Arial,Helvetica,sans-serif; fill: #1b1b1b; }
+.t  { font-size: 18px; font-weight: bold; }
+.st { font-size: 11.5px; }
+.h  { font-size: 13.5px; font-weight: bold; }
+.b  { font-size: 11px; }
+.lt { font-size: 11.5px; font-weight: bold; }
+.n  { font-size: 9.5px; font-style: italic; fill: #555; }
+.m  { font-size: 9.5px; font-weight: bold; fill: #1f6f43; }
+.seg { font-size: 10px; font-weight: bold; }
+.pbox { fill: #fbeaea; stroke: #8a2b2b; stroke-width: 1.4; }
+.hbox { fill: #fdf1e2; stroke: #7a4a12; stroke-width: 1.4; }
+.sbox { fill: #f0f0f0; stroke: #666; stroke-width: 1.4; }
+.nbox { fill: #fffbe6; stroke: #c9a227; stroke-width: 1.2; }
+.w  { fill: none; stroke: #1b1b1b; stroke-width: 1.2; }
+.wl { fill: none; stroke: #aaa; stroke-width: 1; }
+.wd { fill: none; stroke: #8a8a8a; stroke-width: 1.2; stroke-dasharray: 4 3; }
+</style>
+
+<rect x="0" y="0" width="1280" height="700" fill="#fff"/>
+
+<text class="t" x="24" y="40">What a draw costs — measured on the bench</text>
+<text class="st" x="24" y="62">One verified refresh, from the MQTT payload to the rail going back off. Every number is from the 2026-12-09 log, not an estimate.</text>
+
+<!-- ================= bars ================= -->
+<text class="lt" x="140" y="175" text-anchor="end">full</text>
+<rect class="pbox" x="150" y="150" width="84.9" height="40"/>
+<rect class="wl" x="234.9" y="150" width="8.7" height="40"/>
+<rect class="hbox" x="243.6" y="150" width="600.7" height="40"/>
+<rect class="sbox" x="844.3" y="150" width="305.5" height="40"/>
+<text class="seg" x="192" y="174" text-anchor="middle">322 ms</text>
+<text class="seg" x="544" y="174" text-anchor="middle">waveform 2279 ms</text>
+<text class="seg" x="997" y="174" text-anchor="middle">BUSY confirm 1159 ms</text>
+<line class="wd" x1="239" y1="150" x2="239" y2="124"/>
+<text class="n" x="239" y="116" text-anchor="middle">SPI 33 ms</text>
+<text class="b" x="1160" y="175">3793 ms total</text>
+
+<text class="lt" x="140" y="265" text-anchor="end">partial</text>
+<rect class="pbox" x="150" y="240" width="84.9" height="40"/>
+<rect class="wl" x="234.9" y="240" width="16.6" height="40"/>
+<rect class="hbox" x="251.5" y="240" width="156.8" height="40"/>
+<rect class="sbox" x="408.3" y="240" width="305.5" height="40"/>
+<text class="seg" x="192" y="264" text-anchor="middle">322 ms</text>
+<text class="seg" x="330" y="264" text-anchor="middle">waveform 595 ms</text>
+<text class="seg" x="561" y="264" text-anchor="middle">BUSY confirm 1159 ms</text>
+<line class="wd" x1="243" y1="240" x2="243" y2="214"/>
+<text class="n" x="243" y="206" text-anchor="middle">SPI 63 ms</text>
+<text class="b" x="724" y="265">2139 ms total</text>
+
+<text class="n" x="150" y="300">Power-on (322 ms) and the BUSY confirmation window (1159 ms) are identical in both modes — the parts software cannot shorten.</text>
+
+<!-- ================= axis ================= -->
+<line class="w" x1="150" y1="320" x2="1150" y2="320"/>
+<line class="wl" x1="150" y1="320" x2="150" y2="327"/>
+<line class="wl" x1="281.8" y1="320" x2="281.8" y2="327"/>
+<line class="wl" x1="413.6" y1="320" x2="413.6" y2="327"/>
+<line class="wl" x1="545.4" y1="320" x2="545.4" y2="327"/>
+<line class="wl" x1="677.2" y1="320" x2="677.2" y2="327"/>
+<line class="wl" x1="809" y1="320" x2="809" y2="327"/>
+<line class="wl" x1="940.8" y1="320" x2="940.8" y2="327"/>
+<line class="wl" x1="1072.6" y1="320" x2="1072.6" y2="327"/>
+<text class="n" x="150" y="340" text-anchor="middle">0</text>
+<text class="n" x="281.8" y="340" text-anchor="middle">500</text>
+<text class="n" x="413.6" y="340" text-anchor="middle">1000</text>
+<text class="n" x="545.4" y="340" text-anchor="middle">1500</text>
+<text class="n" x="677.2" y="340" text-anchor="middle">2000</text>
+<text class="n" x="809" y="340" text-anchor="middle">2500</text>
+<text class="n" x="940.8" y="340" text-anchor="middle">3000</text>
+<text class="n" x="1072.6" y="340" text-anchor="middle">3500</text>
+<text class="n" x="1160" y="340">ms</text>
+
+<!-- ================= sequence ================= -->
+<rect class="nbox" x="40" y="380" width="600" height="290"/>
+<text class="lt" x="60" y="404">The sequence, in order</text>
+<text class="b" x="60" y="424">1  epd_power_on() — RST reconnect, 100 ms settle,</text>
+<text class="b" x="60" y="438">     reset pulse, BUSY probe (21 × 10 ms) — 322 ms</text>
+<text class="b" x="60" y="456">2  panel_epd_configure() — registers from scratch;</text>
+<text class="b" x="60" y="470">     no profile cache, because after a power-up</text>
+<text class="b" x="60" y="484">     there is nothing to cache</text>
+<text class="b" x="60" y="502">3  panel_epd_write_frame(RED, 0x26) — partial only:</text>
+<text class="b" x="60" y="516">     3750 B of the frame already on the glass</text>
+<text class="b" x="60" y="534">4  panel_epd_write_frame(B/W, 0x24) — 3750 B of</text>
+<text class="b" x="60" y="548">     the new frame — 33 ms for one, 63 ms for both</text>
+<text class="b" x="60" y="566">5  panel_epd_activate() — 0x22 (0xff partial,</text>
+<text class="b" x="60" y="580">     0xf7 full) then MASTER_ACTIVATION</text>
+<text class="b" x="60" y="598">6  BUSY rises: 595 ms partial, 2279 ms full — one</text>
+<text class="b" x="60" y="612">     high phase each, then it falls</text>
+<text class="b" x="60" y="630">7  BUSY_CONFIRM_MS 1000 — it must hold low through</text>
+<text class="b" x="60" y="644">     the window before the draw counts</text>
+<text class="b" x="60" y="662">8  shadow[] = fb — the only place that says so</text>
+
+<rect class="nbox" x="680" y="380" width="560" height="290"/>
+<text class="lt" x="700" y="404">Why the shadow and the policy exist</text>
+<text class="b" x="700" y="424">· A write returning 0 proves nothing: the FIFO</text>
+<text class="b" x="700" y="438">  drains, every byte goes out one pad, no readback.</text>
+<text class="b" x="700" y="456">· BUSY is therefore the only truth, and BUSY is</text>
+<text class="b" x="700" y="470">  the only signal the panel has.</text>
+<text class="b" x="700" y="488">· choose_mode(): full when there is no verified</text>
+<text class="b" x="700" y="502">  shadow, when more than 40% of the frame changed,</text>
+<text class="b" x="700" y="516">  or after 20 partials in a row.</text>
+<text class="b" x="700" y="534">· Every retry is a full refresh, and a failed</text>
+<text class="b" x="700" y="548">  attempt drops the shadow.</text>
+<text class="m" x="700" y="566">· A real day of updates diffs at 2–29%, so nothing</text>
+<text class="m" x="700" y="580">  crosses the 40% line: the periodic full comes</text>
+<text class="m" x="700" y="594">  from the 20-partial cap, not from the size of</text>
+<text class="m" x="700" y="608">  the change.</text>
+<text class="b" x="700" y="626">· A partial saves the waveform — ~90% of the</text>
+<text class="b" x="700" y="640">  energy — and pays 3750 extra SPI bytes.</text>
+
+<text class="n" x="40" y="690">The host suites in tests/ reproduce the frame geometry and the parser; the timing above came off the real panel.</text>
+</svg>

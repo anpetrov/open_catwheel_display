@@ -1,0 +1,173 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="830" viewBox="0 0 1200 830">
+<title>Catwheel display — system schematic</title>
+<style>
+text { font-family: "DejaVu Sans Condensed","DejaVu Sans",Arial,Helvetica,sans-serif; fill: #1b1b1b; }
+.t  { font-size: 18px; font-weight: bold; }
+.st { font-size: 11.5px; }
+.h  { font-size: 13.5px; font-weight: bold; }
+.h2 { font-size: 10.5px; }
+.b  { font-size: 11px; }
+.lt { font-size: 11.5px; font-weight: bold; }
+.n  { font-size: 9.5px; font-style: italic; fill: #555; }
+.m  { font-size: 9.5px; font-weight: bold; fill: #1f6f43; }
+.g  { font-size: 11px; font-weight: bold; fill: #b3261e; }
+.mbox { fill: #e8f0fb; stroke: #23406b; stroke-width: 1.6; }
+.hbox { fill: #fdf1e2; stroke: #7a4a12; stroke-width: 1.6; }
+.pbox { fill: #fbeaea; stroke: #8a2b2b; stroke-width: 1.6; }
+.sbox { fill: #f6f6f6; stroke: #666; stroke-width: 1.2; }
+.nbox { fill: #fffbe6; stroke: #c9a227; stroke-width: 1.2; }
+.w  { fill: none; stroke: #1b1b1b; stroke-width: 1.5; }
+.wd { fill: none; stroke: #8a8a8a; stroke-width: 1.3; stroke-dasharray: 5 4; }
+.wr { fill: none; stroke: #b3261e; stroke-width: 4; }
+.term { fill: #fff; stroke: #1b1b1b; stroke-width: 1.4; }
+</style>
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1b1b1b"/></marker>
+<marker id="ag" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8a8a8a"/></marker>
+<marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#b3261e"/></marker>
+</defs>
+
+<rect x="0" y="0" width="1200" height="830" fill="#fff"/>
+
+<text class="t" x="24" y="40">Catwheel display — system</text>
+<text class="st" x="24" y="62">Minew ME54BS01 (nRF54L15) · Waveshare 2.13" e-Paper HAT (IL3895, 250 × 122) · 3 × AAA · OpenThread sleepy end device</text>
+
+<!-- ================= Home Assistant ================= -->
+<rect class="nbox" x="700" y="80" width="420" height="100"/>
+<text class="h" x="720" y="108">Home Assistant</text>
+<text class="b" x="720" y="128">MQTT broker  fd00:dead:beef::2:1883</text>
+<text class="b" x="720" y="146">topic  homeassistant/sensor/catwheel/display</text>
+<text class="b" x="720" y="164">BISON OTA over the same thread</text>
+
+<polyline class="wd" points="760,180 760,215 460,215 460,250" marker-end="url(#ag)"/>
+<text class="h2" x="610" y="208" text-anchor="middle">802.15.4 — MQTT payloads, JSON or plain string</text>
+
+<!-- ================= MCU ================= -->
+<rect class="mbox" x="280" y="250" width="320" height="280"/>
+<text class="h" x="300" y="278">Minew ME54BS01</text>
+<text class="h2" x="300" y="296">nRF54L15 — MCU and radio, always powered</text>
+
+<rect class="sbox" x="300" y="308" width="280" height="46"/>
+<text class="b" x="312" y="328">802.15.4 — OpenThread MTD SED</text>
+<text class="n" x="312" y="344">poll period 1000 ms, sleep between polls</text>
+
+<rect class="sbox" x="300" y="364" width="280" height="46"/>
+<text class="b" x="312" y="384">SPIM22 @ 1 MHz · DC / CS / RST / BUSY</text>
+<text class="n" x="312" y="400">configure → write_frame → activate</text>
+
+<rect class="sbox" x="300" y="420" width="280" height="46"/>
+<text class="b" x="312" y="440">UART20 console, TX / RX only</text>
+<text class="n" x="312" y="456">uart20_epd_default — no RTS/CTS here</text>
+
+<rect class="sbox" x="300" y="476" width="280" height="46"/>
+<text class="b" x="312" y="496">app — MQTT client and draw policy</text>
+<text class="n" x="312" y="512">shadow[] 3750 B = the frame on the glass</text>
+
+<!-- ================= HAT / panel ================= -->
+<rect class="hbox" x="820" y="250" width="300" height="280"/>
+<text class="h" x="840" y="278">Waveshare 2.13" e-Paper HAT</text>
+<text class="h2" x="840" y="296">IL3895 / SSD1680-class · 250 × 122</text>
+
+<rect class="sbox" x="840" y="308" width="260" height="46"/>
+<text class="b" x="852" y="328">HAT LDO + level shifter</text>
+<text class="n" x="852" y="344">supply gated by RST through Q31/Q32</text>
+
+<rect class="sbox" x="840" y="364" width="260" height="46"/>
+<text class="b" x="852" y="384">controller — OTP waveforms</text>
+<text class="n" x="852" y="400">full 0xf7 · partial 0xff · border waveform in DT</text>
+
+<rect class="sbox" x="840" y="420" width="260" height="46"/>
+<text class="b" x="852" y="440">e-ink glass 250 × 122</text>
+<text class="n" x="852" y="456">bi-stable — the image survives power off</text>
+
+<rect class="sbox" x="840" y="476" width="260" height="46"/>
+<text class="b" x="852" y="496">SPI, write-only — no MISO</text>
+<text class="n" x="852" y="512">no readback: a write returning 0 proves nothing</text>
+
+<!-- ================= MCU to panel ================= -->
+<line class="w" x1="600" y1="300" x2="820" y2="300" marker-end="url(#a)"/>
+<text class="h2" x="710" y="290" text-anchor="middle">SCK · P1.11</text>
+
+<line class="w" x1="600" y1="336" x2="820" y2="336" marker-end="url(#a)"/>
+<text class="h2" x="710" y="326" text-anchor="middle">MOSI · P1.06</text>
+
+<line class="w" x1="600" y1="372" x2="820" y2="372" marker-end="url(#a)"/>
+<text class="h2" x="710" y="362" text-anchor="middle">CS · P2.10 (active low)</text>
+
+<line class="w" x1="600" y1="408" x2="820" y2="408" marker-end="url(#a)"/>
+<text class="h2" x="710" y="398" text-anchor="middle">DC · P1.09 (active high)</text>
+
+<line class="w" x1="600" y1="444" x2="820" y2="444" marker-end="url(#a)"/>
+<text class="h2" x="710" y="434" text-anchor="middle">RST · P1.12 (active low)</text>
+
+<line class="w" x1="820" y1="480" x2="600" y2="480" marker-end="url(#a)"/>
+<text class="h2" x="710" y="470" text-anchor="middle">BUSY · P2.06 — the only input</text>
+
+<polyline class="wd" points="615,444 615,700" marker-end="url(#ag)"/>
+<text class="n" x="640" y="560">RST also gates</text>
+<text class="n" x="640" y="574">the HAT's LDO</text>
+
+<!-- ================= console ================= -->
+<rect class="sbox" x="40" y="430" width="200" height="80"/>
+<text class="lt" x="55" y="452">Console — uart20</text>
+<text class="b" x="55" y="470">TX P1.04 · RX P1.05</text>
+<text class="n" x="55" y="486">115200, DK-assigned pins</text>
+<line class="w" x1="240" y1="455" x2="280" y2="455" marker-end="url(#a)"/>
+<line class="w" x1="280" y1="485" x2="240" y2="485" marker-end="url(#a)"/>
+
+<!-- ================= power ================= -->
+<rect class="pbox" x="30" y="595" width="160" height="85"/>
+<text class="lt" x="45" y="620">3 × AAA</text>
+<text class="b" x="45" y="640">≈4.5 V fresh</text>
+<text class="n" x="45" y="656">tapers to ~1.8 V</text>
+<text class="n" x="45" y="670">shared GND throughout</text>
+
+<rect class="pbox" x="215" y="590" width="175" height="95"/>
+<text class="lt" x="230" y="614">TPS7A0533PDBZR</text>
+<text class="b" x="230" y="632">3.3 V LDO</text>
+<text class="n" x="230" y="648">EN must be driven high —</text>
+<text class="n" x="230" y="662">internal pulldown</text>
+<text class="n" x="230" y="676">feeds MCU and HAT</text>
+
+<line class="w" x1="190" y1="637" x2="215" y2="637" marker-end="url(#a)"/>
+<polyline class="wr" points="390,637 1120,637"/>
+<text class="g" x="960" y="625">3V3 — always on</text>
+
+<line class="wr" x1="440" y1="637" x2="440" y2="530" marker-end="url(#ar)"/>
+<text class="b" x="452" y="585">3V3 → module VCC (pin 14)</text>
+<text class="n" x="452" y="599">MCU and radio, never switched</text>
+
+<line class="wr" x1="900" y1="637" x2="900" y2="530" marker-end="url(#ar)"/>
+<text class="b" x="912" y="585">3V3 → HAT input</text>
+<text class="n" x="912" y="599">always on — the gating</text>
+<text class="n" x="912" y="613">is downstream of it</text>
+
+<rect class="pbox" x="560" y="700" width="220" height="90"/>
+<text class="lt" x="575" y="724">Q31 / Q32</text>
+<text class="b" x="575" y="742">HAT LDO + shifter switch</text>
+<text class="n" x="575" y="758">RST high → on</text>
+<text class="n" x="575" y="772">RST released → the HAT's</text>
+<text class="n" x="575" y="786">own pull-down takes over → off</text>
+
+<!-- ================= legend and budget ================= -->
+<rect class="nbox" x="30" y="700" width="480" height="105"/>
+<text class="lt" x="45" y="722">Legend</text>
+<line class="w" x1="45" y1="738" x2="75" y2="738" marker-end="url(#a)"/>
+<text class="b" x="85" y="742">wire — arrow = direction</text>
+<line class="wd" x1="45" y1="758" x2="75" y2="758"/>
+<text class="b" x="85" y="762">dashed = control / logical</text>
+<line class="wr" x1="45" y1="778" x2="75" y2="778"/>
+<text class="b" x="85" y="782">3V3 rail</text>
+<text class="n" x="250" y="742">Pin names and levels come from</text>
+<text class="n" x="250" y="756">app/app.overlay, which overrides</text>
+<text class="n" x="250" y="770">the DK board target. Pin detail:</text>
+<text class="n" x="250" y="784">panel-interface.svg</text>
+
+<rect class="nbox" x="820" y="700" width="300" height="105"/>
+<text class="lt" x="835" y="722">Idle ~40 µA needs all three:</text>
+<text class="b" x="835" y="742">1 · console UART suspended</text>
+<text class="b" x="835" y="758">2 · unused RAM powered down</text>
+<text class="b" x="835" y="774">3 · HAT rail off (RST released)</text>
+<text class="n" x="835" y="792">miss one and the board sits ~150 µA</text>
+</svg>

@@ -5,6 +5,12 @@ The primary design goal is to achieve minimum power usage and keep project last 
 
 nRF54L15 chip is used on with Minew ME54BS01-nRF54L15 module.
 
+Power is one TPS7A0533PDBZR LDO feeding both the module and the e-paper HAT.
+The HAT's own rail is switched off between draws -- RST is its power switch --
+which is most of what makes the idle current ~40 µA. See
+[docs/HARDWARE.md](docs/HARDWARE.md) for the wiring and
+[docs/schematics/](docs/schematics/) for the drawings.
+
 It is the display half of the open-catwheel pair: the wheel device
 ([open_catwheel](../open_catwheel)) publishes `catwheel/state` over MQTT,
 Home Assistant repopulates it as a dashboard payload on

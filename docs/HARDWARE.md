@@ -1,7 +1,8 @@
 # Hardware
 
 Catwheel display: an nRF54L15 driving a monochrome e-paper panel (SSD1680
-controller), on 3×AAA, on OpenThread, drawing Home Assistant MQTT payloads.
+controller), on 3×AAA through a single **TPS7A0533PDBZR** LDO that powers both
+the MCU and the panel HAT, on OpenThread, drawing Home Assistant MQTT payloads.
 
 The authoritative source for every connection below is
 [`app/app.overlay`](../app/app.overlay), which overrides the pin assignment
@@ -9,10 +10,10 @@ that the build's board target brings in. Where this page and the overlay
 disagree, the overlay is right and this page is a bug.
 
 ```
- 3x AAA ──► LDO (TPS7A05, EN must be driven high) ──► 3V3 ──┬──► ME54BS01 VCC (pin 14)
-                                                            └──► HAT input ──► HAT LDO ──► panel VCC
-                                                                                   ▲
-                                                    RST  P1.12 ─────────────────────┘  Q31/Q32
+ 3x AAA ──► LDO (TPS7A0533PDBZR, EN driven high) ──► 3V3 ──┬──► ME54BS01 VCC (pin 14)
+                                                           └──► HAT input ──► HAT LDO ──► panel VCC
+                                                                                  ▲
+                                                     RST  P1.12 ───────────────────┘  Q31/Q32
 
 
  ME54BS01 (nRF54L15)          SPIM22 @ 1 MHz                    SSD1680 panel
@@ -31,6 +32,21 @@ disagree, the overlay is right and this page is a bug.
  2.4 GHz       802.15.4 / OpenThread MTD sleepy end device (no GPIO)
  SWD           module pins 25/26
 ```
+
+## Schematics
+
+Four drawings in [`docs/schematics/`](schematics/). None of them is a
+redrawn datasheet page: every pin, level and number in them comes from
+`app/app.overlay` or from the bench log.
+
+| | |
+|---|---|
+| [`system.svg`](schematics/system.svg) | the whole device — cells, the one LDO, the module, the HAT, the panel, and where Home Assistant sits |
+| [`panel-interface.svg`](schematics/panel-interface.svg) | every wire with its pin, its level and its direction, including the pad that is declared and never wired |
+| [`power.svg`](schematics/power.svg) | the rail tree, RST as the HAT's power switch through Q31/Q32, and the back-feed path |
+| [`draw-cost.svg`](schematics/draw-cost.svg) | what one draw costs, segment by segment, measured |
+
+They are plain SVG, so a change to one is a readable diff.
 
 ## Signals
 
@@ -97,8 +113,8 @@ Two modes, chosen per draw by [`app/src/display.c`](../app/src/display.c):
 
 | | what goes to the panel | waveform |
 |---|---|---|
-| **full** | 3750 B to the B/W plane (0x24) | ~2.5 s, drives every pixel through both extremes |
-| **partial** | 3750 B of the previous frame to the RED plane (0x26) + 3750 B of the new one to B/W | a few hundred ms, diffs the two planes |
+| **full** | 3750 B to the B/W plane (0x24) | 2279 ms measured, one phase — drives every pixel through both extremes |
+| **partial** | 3750 B of the previous frame to the RED plane (0x26) + 3750 B of the new one to B/W | 595 ms measured, one phase — diffs the two planes |
 
 The reason both planes go on a partial, and the reason there is a 3750-byte
 `shadow[]` in the application at all: **the panel keeps neither.** RST is the
@@ -128,7 +144,7 @@ then the *application* watches BUSY and decides whether the refresh happened.
 Three things from `ssd16xx.c` are deliberately not in it:
 
 1. `ssd16xx_write()` calls `ssd16xx_update_display()` whenever "blanking"
-   happens to be off, so a function named *write* could start a 2.5 s
+   happens to be off, so a function named *write* could start a 2.3 s
    waveform. The application was calling `display_write()` purely to make the
    driver resend its profile registers after a power cycle, and paying for an
    unrequested refresh plus 11250 bytes of SPI on every draw.
@@ -158,13 +174,16 @@ reports success and paints nothing.
 
 The panel is *not* always powered, and RST is the switch:
 
+One LDO for the whole board. The TPS7A0533PDBZR's 3V3 rail powers both the
+MCU **and** the HAT; the panel's own VCC comes from the HAT's LDO downstream
+of the RST-gated switch, which is why cutting the rail costs the MCU nothing.
+
 ```
-3xAAA -> LDO -> 3V3 -> module VCC           (MCU always on this rail)
-                 \
-                  -> HAT input -> HAT LDO -> panel VCC
-                               ^
-                               |
-                     gated by RST (P1.12) through Q31/Q32
+3xAAA -> TPS7A0533PDBZR -> 3V3 ─┬-> module VCC      (MCU always on this rail)
+                                └-> HAT input -> HAT LDO -> panel VCC
+                                             ^
+                                             |
+                                   gated by RST (P1.12) through Q31/Q32
 ```
 
 Releasing `P1.12` (the pin goes high-impedance, the HAT's own pull-down takes
@@ -183,7 +202,7 @@ Consequences worth remembering:
   can take back down. To stop an in-flight refresh, pulse RST first: a master
   reset returns `POWER_SETTING` — the front end — to its power-on default,
   which is off. `epd_boot_power_off()` does exactly that.
-- **The TPS7A05 has an internal pulldown on EN.** Unlike the 3-pin MCP1702 it
+- **The TPS7A0533PDBZR has an internal pulldown on EN.** Unlike the 3-pin MCP1702 it
   replaces, a floating EN means off or marginal. It also has an output
   capacitance floor (0.47 µF *effective*, after DC-bias derating) and a
   foldback current limit.
@@ -240,19 +259,24 @@ it was.
 | | |
 |---|---|
 | Idle, connected | ~40 µA |
-| Panel full-refresh waveform (BUSY high) | ~2.5 s measured |
-| Panel partial-refresh waveform (BUSY high) | unmeasured — the first thing `panel partial` should report |
-| SPI bytes per draw | 3750 full, 7500 partial (was ~18750, including the 11250-byte profile-forcing write the fork deleted) |
-| `panel_epd_write_frame()` of one plane | ~30 ms of wire at 1 MHz |
-| Awake time per draw | ~3.5 s full |
+| Panel full-refresh waveform (BUSY high) | 2279 ms measured, one high phase |
+| Panel partial-refresh waveform (BUSY high) | **595 ms measured, one high phase** (2026-12-09) — 3.8× shorter than a full |
+| SPI bytes per draw | 3750 full, 7500 partial (was ~18750, including the 11250-byte profile-forcing write the fork deleted) — **33 ms and 63 ms** on the wire at 1 MHz |
+| `panel_epd_write_frame()` of one plane | 33 ms of wire at 1 MHz, measured |
+| Awake time per draw | **3793 ms full, 2139 ms partial** — 322 ms power-on + SPI + waveform + a fixed 1159 ms BUSY confirmation window |
+| Frame diff of a real update | 2–29 % over a day of payloads. Nothing crosses the 40 % threshold, so the periodic full comes from `MAX_PARTIALS`, not from the size of the change |
 | Designed refresh rate | ≤100 updates/day |
 | Estimated drain at 100 draws/day | ~3 mAh/day → ~1.1–1.3 years on 3×AAA |
 
-Roughly 90 % of a draw's energy is the waveform: ~2.5 s of the ~3.5 s awake,
-against ~90 ms of SPI. That is why the partial path is the whole optimization
-and the SPI clock is a rounding error, and it is also why both are worth
-measuring rather than arguing about — the two figures the model still lacks
-are the partial waveform's duration and the ~20–25 mA a refresh draws from
+Roughly 90 % of a *full* draw's energy is its waveform. A partial changes
+that arithmetic, and now that both are measured it is worth saying so: 595 ms
+of waveform against 322 ms of power-on and a fixed 1159 ms of BUSY
+confirmation. On a partial the two fixed parts are the majority of the awake
+time, so the thing left to optimize is the confirmation window, not the
+waveform. The SPI clock stays a rounding error either way — 4 MHz would take
+a partial's 63 ms to about 16 ms, under 1 % of the draw.
+
+The one figure the model still lacks is the ~20–25 mA a refresh draws from
 the boost stage, which is an assumption, not a measurement. It is the
 controller generating ±20 V, and it is worth ten seconds on a PPK to replace.
 

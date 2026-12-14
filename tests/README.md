@@ -1,22 +1,24 @@
 # Host tests
 
-Two suites that run on a dev machine, with no board, no debugger and no
-flashing. They exist because the two failure modes on this device are
-invisible from the firmware's own point of view: `display_write()` returns 0
-whether or not the panel received anything, and a payload that parses
-"successfully" can still mean the wrong number.
+Three suites that run on a dev machine, with no board, no debugger and no
+flashing. They exist because the failure modes on this device are invisible
+from the firmware's own point of view: `display_write()` returns 0 whether or
+not the panel received anything, a payload that parses "successfully" can
+still mean the wrong number, and a hand-drawn schematic can say the wrong
+thing in a perfectly well-formed file.
 
-Run both before flashing. Together they take a couple of seconds.
+Run them before flashing. Together they take a couple of seconds.
 
 ```sh
 tests/dash_test/run.sh                    # the parser, against stub and real json
 tests/panel_render/build.sh               # render the default payload
 python3 tests/panel_render/sweep.py       # 21 payloads + a monotone bar sweep
+tests/schematics/run.sh                   # the drawings: no label lost, no wire through a word
 ```
 
-Both need a Zephyr tree for `lib/utils/json.c`. That comes from the usual
-`source .../venv/bin/activate` (which exports `ZEPHYR_BASE`); otherwise set
-`ZEPHYR=/path/to/zephyr`.
+The first two need a Zephyr tree for `lib/utils/json.c`. That comes from the
+usual `source .../venv/bin/activate` (which exports `ZEPHYR_BASE`); otherwise
+set `ZEPHYR=/path/to/zephyr`. The third needs nothing but PIL.
 
 ## `dash_test/` — does a payload become the right number?
 
@@ -81,3 +83,15 @@ centred on the advance width, not the painted width, so the leading digit of
 
 `display_drawing.inc`, `render`, `*.pbm`, `*.pbm.raw` and `*.png` are build
 output — delete them freely, `build.sh` regenerates them.
+
+## `schematics/` — does the drawing say what it says?
+
+`run.sh` checks every SVG in `docs/schematics/` and fails on the four ways a
+hand-laid-out diagram breaks: text off the canvas, two labels on top of each
+other, a label straddling a box edge, or a wire running through a word.
+
+Widths come from DejaVuSansCondensed — the family the SVGs ask for — plus 12 %
+slack, because a browser may substitute a wider font. It is a layout check,
+not a correctness check: it cannot tell you the panel is 250 wide rather than
+256, only that the picture says something and says it legibly. The geometry
+itself comes from `app/app.overlay`, the same source `panel_render/` reads.

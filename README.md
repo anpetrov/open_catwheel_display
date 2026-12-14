@@ -5,6 +5,14 @@ The primary design goal is to achieve minimum power usage and keep project last 
 
 nRF54L15 chip is used on with Minew ME54BS01-nRF54L15 module.
 
+It is the display half of the open-catwheel pair: the wheel device
+([open_catwheel](../open_catwheel)) publishes `catwheel/state` over MQTT,
+Home Assistant repopulates it as a dashboard payload on
+`homeassistant/sensor/catwheel/display`, and this device renders each
+cat's average weight and step counts on e-paper. Mounted next to the
+wheel it is the at-a-glance view of the cats' workouts -- no walking over
+to the HA panel, no waking a tablet.
+
 
 ## OTA
 

@@ -1084,10 +1084,12 @@ static int fit_scale(const char *s, int max_scale, int min_scale)
  * epd_power_off(): only call it when BUSY is low, i.e. after a
  * refresh has finished. It disconnects RST
  * (gpio_pin_configure_dt(&rst_gpio, GPIO_DISCONNECTED)), so
- * nothing drives the pin: the HAT's pull-down pulls RST low,
- * Q31/Q32 turn off, and the HAT's LDO + level shifter lose
- * power -- total draw goes to ~0 instead of ~2 mA. The
- * e-paper image stays on screen; e-paper is bi-stable.
+ * nothing drives the pin: the HAT's base network pulls Q32
+ * off, so the HAT's own Q31/Q32 switch opens and its LDO +
+ * level shifter lose power -- total draw goes to ~0 instead
+ * of ~2 mA. Both transistors are on the HAT, not on this
+ * board. The e-paper image stays on screen; e-paper is
+ * bi-stable.
  *
  * epd_power_on(): reconnect RST as an output, inactive
  * (physical high for an active-low pin), wait for the HAT

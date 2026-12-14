@@ -165,9 +165,9 @@ text { font-family: "DejaVu Sans Condensed","DejaVu Sans",Arial,Helvetica,sans-s
 <text class="b" x="362" y="762">  with perfectly healthy-looking logs.</text>
 
 <rect class="sbox" x="790" y="690" width="190" height="62"/>
-<text class="lt" x="800" y="712">Q31 / Q32</text>
-<text class="n" x="800" y="730">HAT LDO enable</text>
-<text class="n" x="800" y="744">see power.svg</text>
+<text class="lt" x="800" y="712">Q32 base ← RST</text>
+<text class="n" x="800" y="730">the switch is on the HAT</text>
+<text class="n" x="800" y="744">chain in power.svg</text>
 
 <text class="n" x="30" y="798">Solid = wired · arrow = direction · dashed = control or not wired · open circle = pad terminal</text>
 </svg>

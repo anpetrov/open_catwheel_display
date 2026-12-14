@@ -11,9 +11,9 @@ disagree, the overlay is right and this page is a bug.
 
 ```
  3x AAA ──► LDO (TPS7A0533PDBZR, EN driven high) ──► 3V3 ──┬──► ME54BS01 VCC (pin 14)
-                                                           └──► HAT input ──► HAT LDO ──► panel VCC
+                                                           └──► HAT VCC ──► Q31/Q32 (HAT) ──► HAT LDO ──► panel VCC
                                                                                   ▲
-                                                     RST  P1.12 ───────────────────┘  Q31/Q32
+                                                           RST P1.12 ─────────────┘
 
 
  ME54BS01 (nRF54L15)          SPIM22 @ 1 MHz                    SSD1680 panel
@@ -43,7 +43,7 @@ redrawn datasheet page: every pin, level and number in them comes from
 |---|---|
 | [`system.svg`](schematics/system.svg) | the whole device — cells, the one LDO, the module, the HAT, the panel, and where Home Assistant sits |
 | [`panel-interface.svg`](schematics/panel-interface.svg) | every wire with its pin, its level and its direction, including the pad that is declared and never wired |
-| [`power.svg`](schematics/power.svg) | the rail tree, RST as the HAT's power switch through Q31/Q32, and the back-feed path |
+| [`power.svg`](schematics/power.svg) | the rail tree, RST as the HAT's power switch (Q31/Q32 live on the HAT), and the back-feed path |
 | [`draw-cost.svg`](schematics/draw-cost.svg) | what one draw costs, segment by segment, measured |
 
 They are plain SVG, so a change to one is a readable diff.
@@ -180,16 +180,35 @@ of the RST-gated switch, which is why cutting the rail costs the MCU nothing.
 
 ```
 3xAAA -> TPS7A0533PDBZR -> 3V3 ─┬-> module VCC      (MCU always on this rail)
-                                └-> HAT input -> HAT LDO -> panel VCC
-                                             ^
-                                             |
-                                   gated by RST (P1.12) through Q31/Q32
+                                └-> HAT input -> HAT's Q31/Q32 -> HAT LDO -> panel VCC
+                                                  RST (P1.12) drives Q32's base:
+                                                  driven high = HAT powered,
+                                                  low or floating = HAT off
 ```
 
-Releasing `P1.12` (the pin goes high-impedance, the HAT's own pull-down takes
-over) turns `Q31`/`Q32` off, which drops the HAT's LDO and its level shifter.
-That is the difference between roughly 0 µA and roughly 2 mA with the radio
-asleep. `epd_power_off()` does exactly that.
+Releasing `P1.12` (the pin goes high-impedance) turns the HAT's switch off,
+which drops its LDO and its level shifter. That is the difference between
+roughly 0 µA and roughly 2 mA with the radio asleep, and `epd_power_off()`
+does exactly that.
+
+**Q31 and Q32 are on the HAT, not on this board.** There is no load switch on
+this board at all. The vendor schematic for the 2.13inch e-Paper HAT (V2.2)
+wires `EPD_RST` through a 1 k base resistor into `Q32` (S8050); `Q32`'s
+collector pulls `VCC_EN`, which drives the gate of `Q31` (AO3401, P-channel)
+between the input rail and `VCC_INT`, the HAT's switched panel rail. RST high
+(released — RES# is active low) powers the HAT; RST low or floating powers it
+off. So the switch is real and the mechanism above was right, and what was
+wrong was the location: the pair belongs to the HAT, and this board only ever
+drove its base.
+
+**One consequence worth a scope.** The same edge that resets the panel turns
+`Q32` off, so `VCC_INT` droops for as long as RST is asserted: the ~20 ms
+reset pulse in `epd_power_on()` is, briefly, a power cut too. Either the HAT's
+caps hold that rail up through the pulse or the panel's boot never drives
+BUSY, and the log cannot tell which — BUSY has never been seen during the
+pulse (0/21 samples high, in every log so far). A scope on `VCC_INT` would,
+and it is the one place where the vendor schematic and the firmware's
+assumptions could still disagree.
 
 Consequences worth remembering:
 

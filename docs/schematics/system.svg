@@ -15,6 +15,7 @@ text { font-family: "DejaVu Sans Condensed","DejaVu Sans",Arial,Helvetica,sans-s
 .mbox { fill: #e8f0fb; stroke: #23406b; stroke-width: 1.6; }
 .hbox { fill: #fdf1e2; stroke: #7a4a12; stroke-width: 1.6; }
 .pbox { fill: #fbeaea; stroke: #8a2b2b; stroke-width: 1.6; }
+.xbox { fill: #fff; stroke: #8a2b2b; stroke-width: 1.4; stroke-dasharray: 6 4; }
 .sbox { fill: #f6f6f6; stroke: #666; stroke-width: 1.2; }
 .nbox { fill: #fffbe6; stroke: #c9a227; stroke-width: 1.2; }
 .w  { fill: none; stroke: #1b1b1b; stroke-width: 1.5; }
@@ -71,7 +72,7 @@ text { font-family: "DejaVu Sans Condensed","DejaVu Sans",Arial,Helvetica,sans-s
 
 <rect class="sbox" x="840" y="308" width="260" height="46"/>
 <text class="b" x="852" y="328">HAT LDO + level shifter</text>
-<text class="n" x="852" y="344">supply gated by RST through Q31/Q32</text>
+<text class="n" x="852" y="344">switched by the HAT's Q31/Q32, from RST</text>
 
 <rect class="sbox" x="840" y="364" width="260" height="46"/>
 <text class="b" x="852" y="384">controller — OTP waveforms</text>
@@ -105,8 +106,8 @@ text { font-family: "DejaVu Sans Condensed","DejaVu Sans",Arial,Helvetica,sans-s
 <text class="h2" x="710" y="470" text-anchor="middle">BUSY · P2.06 — the only input</text>
 
 <polyline class="wd" points="615,444 615,700" marker-end="url(#ag)"/>
-<text class="n" x="640" y="560">RST also gates</text>
-<text class="n" x="640" y="574">the HAT's LDO</text>
+<text class="n" x="640" y="560">RST drives the</text>
+<text class="n" x="640" y="574">HAT's Q32 base</text>
 
 <!-- ================= console ================= -->
 <rect class="sbox" x="40" y="430" width="200" height="80"/>
@@ -143,12 +144,12 @@ text { font-family: "DejaVu Sans Condensed","DejaVu Sans",Arial,Helvetica,sans-s
 <text class="n" x="912" y="599">always on — the gating</text>
 <text class="n" x="912" y="613">is downstream of it</text>
 
-<rect class="pbox" x="560" y="700" width="220" height="90"/>
-<text class="lt" x="575" y="724">Q31 / Q32</text>
-<text class="b" x="575" y="742">HAT LDO + shifter switch</text>
-<text class="n" x="575" y="758">RST high → on</text>
-<text class="n" x="575" y="772">RST released → the HAT's</text>
-<text class="n" x="575" y="786">own pull-down takes over → off</text>
+<rect class="xbox" x="560" y="700" width="220" height="90"/>
+<text class="lt" x="575" y="724">Q32 + Q31 — on the HAT</text>
+<text class="b" x="575" y="742">RST → 1k → Q32 base →</text>
+<text class="b" x="575" y="758">VCC_EN → Q31 gate → VCC_INT</text>
+<text class="n" x="575" y="772">RST high → HAT powered;</text>
+<text class="n" x="575" y="786">low or floating → HAT off</text>
 
 <!-- ================= legend and budget ================= -->
 <rect class="nbox" x="30" y="700" width="480" height="105"/>

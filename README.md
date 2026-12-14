@@ -11,6 +11,8 @@ which is most of what makes the idle current ~40 µA. See
 [docs/HARDWARE.md](docs/HARDWARE.md) for the wiring and
 [docs/schematics/](docs/schematics/) for the drawings.
 
+![The whole device: cells, the one LDO, the module, the HAT, the panel, and where Home Assistant sits](docs/schematics/system.svg)
+
 It is the display half of the open-catwheel pair: the wheel device
 ([open_catwheel](../open_catwheel)) publishes `catwheel/state` over MQTT,
 Home Assistant repopulates it as a dashboard payload on

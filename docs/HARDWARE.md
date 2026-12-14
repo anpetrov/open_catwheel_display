@@ -37,7 +37,10 @@ disagree, the overlay is right and this page is a bug.
 
 Four drawings in [`docs/schematics/`](schematics/). None of them is a
 redrawn datasheet page: every pin, level and number in them comes from
-`app/app.overlay` or from the bench log.
+`app/app.overlay` or from the bench log. The other three are embedded at
+the head of the section they document.
+
+![The whole device: cells, the one LDO, the module, the HAT, the panel, and where Home Assistant sits](schematics/system.svg)
 
 | | |
 |---|---|
@@ -49,6 +52,8 @@ redrawn datasheet page: every pin, level and number in them comes from
 They are plain SVG, so a change to one is a readable diff.
 
 ## Signals
+
+![Every wire pin-to-pin with its level and direction](schematics/panel-interface.svg)
 
 | nRF54L15 | Function | Direction | Node in the overlay | Notes |
 |---|---|---|---|---|
@@ -108,6 +113,8 @@ and both matter:
   rows are padded to a byte boundary.
 
 ## Refresh: what a draw actually costs
+
+![What one draw costs, segment by segment, measured](schematics/draw-cost.svg)
 
 Two modes, chosen per draw by [`app/src/display.c`](../app/src/display.c):
 
@@ -171,6 +178,8 @@ which upstream never writes) are per-profile overrides for the day a partial
 reports success and paints nothing.
 
 ## Power
+
+![The rail tree, RST as the HAT's power switch, and the back-feed path](schematics/power.svg)
 
 The panel is *not* always powered, and RST is the switch:
 

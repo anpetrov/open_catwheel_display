@@ -9,6 +9,12 @@ The authoritative source for every connection below is
 that the build's board target brings in. Where this page and the overlay
 disagree, the overlay is right and this page is a bug.
 
+![The whole device: cells, the one LDO, the module, the HAT, the panel, and where Home Assistant sits](schematics/system.svg)
+
+*The whole device on one page — three cells, the single TPS7A0533PDBZR, the
+module, the HAT, the panel, and where Home Assistant sits. The ASCII map
+below carries the same wiring in plain text, with the module pin numbers.*
+
 ```
  3x AAA ──► LDO (TPS7A0533PDBZR, EN driven high) ──► 3V3 ──┬──► ME54BS01 VCC (pin 14)
                                                            └──► HAT VCC ──► Q31/Q32 (HAT) ──► HAT LDO ──► panel VCC
@@ -37,21 +43,25 @@ disagree, the overlay is right and this page is a bug.
 
 Four drawings in [`docs/schematics/`](schematics/). None of them is a
 redrawn datasheet page: every pin, level and number in them comes from
-`app/app.overlay` or from the bench log. The other three are embedded at
-the head of the section they document.
+`app/app.overlay` or from the bench log. `system.svg` is embedded under the
+heading above; the other three are embedded at the head of the section each
+one documents. This is the index.
 
-![The whole device: cells, the one LDO, the module, the HAT, the panel, and where Home Assistant sits](schematics/system.svg)
-
-| | |
-|---|---|
-| [`system.svg`](schematics/system.svg) | the whole device — cells, the one LDO, the module, the HAT, the panel, and where Home Assistant sits |
-| [`panel-interface.svg`](schematics/panel-interface.svg) | every wire with its pin, its level and its direction, including the pad that is declared and never wired |
-| [`power.svg`](schematics/power.svg) | the rail tree, RST as the HAT's power switch (Q31/Q32 live on the HAT), and the back-feed path |
-| [`draw-cost.svg`](schematics/draw-cost.svg) | what one draw costs, segment by segment, measured |
+| Drawing | What it shows | Where it is embedded |
+|---|---|---|
+| [`system.svg`](schematics/system.svg) | the whole device — cells, the one LDO, the module, the HAT, the panel, and where Home Assistant sits | under the heading above |
+| [`panel-interface.svg`](schematics/panel-interface.svg) | every wire with its pin, its level and its direction, including the pad that is declared and never wired | [Signals](#signals) |
+| [`power.svg`](schematics/power.svg) | the rail tree, RST as the HAT's power switch (Q31/Q32 live on the HAT), and the back-feed path | [Power](#power) |
+| [`draw-cost.svg`](schematics/draw-cost.svg) | what one draw costs, segment by segment, measured | [Refresh](#refresh-what-a-draw-actually-costs) |
 
 They are plain SVG, so a change to one is a readable diff.
 
 ## Signals
+
+The drawing below is the table's information as a picture: every wire, its
+pin, its level and its direction — including MISO, which the pinctrl group
+declares and no trace carries. Read it together with the table: the picture
+shows what is connected, the table says which overlay node owns each pad.
 
 ![Every wire pin-to-pin with its level and direction](schematics/panel-interface.svg)
 
@@ -113,6 +123,12 @@ and both matter:
   rows are padded to a byte boundary.
 
 ## Refresh: what a draw actually costs
+
+The chart below is measured, not modelled: every segment comes from the
+2026-12-09 bench log, and the two bars are one draw each in the two modes
+the policy further down chooses between. The fixed parts — the 322 ms
+power-on and the 1159 ms BUSY confirmation — are the same in both, which is
+the point of the chart.
 
 ![What one draw costs, segment by segment, measured](schematics/draw-cost.svg)
 
@@ -179,9 +195,14 @@ reports success and paints nothing.
 
 ## Power
 
-![The rail tree, RST as the HAT's power switch, and the back-feed path](schematics/power.svg)
+The panel is *not* always powered, and RST is the switch. The rail tree
+below is the whole power story as a picture: the cells, the one LDO on this
+board, the switching done by the HAT's own transistors, and the one path
+that keeps an "off" panel from being fully off — back-feed through the
+level shifter's ESD diodes. The rest of this section is the argument for
+each of those.
 
-The panel is *not* always powered, and RST is the switch:
+![The rail tree, RST as the HAT's power switch, and the back-feed path](schematics/power.svg)
 
 One LDO for the whole board. The TPS7A0533PDBZR's 3V3 rail powers both the
 MCU **and** the HAT; the panel's own VCC comes from the HAT's LDO downstream
